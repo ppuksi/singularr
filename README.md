@@ -1,0 +1,113 @@
+# Singularr
+
+A local file-level index of a Torznab tracker.
+
+A tracker feed tells you a release's title and size. Singularr adds the file list inside each
+release: which episodes a season pack holds, and every file name with its size. Search then works
+on file names, a season pack matches an episode query, and a download can take one file out of a
+three-hundred-file pack. The index runs on your own machine and searches never touch the tracker;
+every `.torrent` still comes from the tracker with your own passkey.
+
+## What it does
+
+- Torznab endpoint: `t=caps`, `t=search`, `t=tvsearch`, `t=movie` for Prowlarr, Sonarr and Radarr.
+- Search over titles **and** file paths. `S07E03` finds releases whose episode is only in the name.
+- Episode table from the file names (`S01E02`, `1x02`, anime `- 07`), so `tvsearch&season=&ep=`
+  matches a season pack that has no episode in its title.
+- `t=get` is proxied to the tracker, never cached or re-served.
+- File API: `/api/search` returns the matching file rows, `/api/files?hash=` lists one release.
+- Grab: take only the files you pick out of a pack (`add stopped` → `filePrio` 0/1 → resume → verify).
+
+## Install
+
+1. `git clone https://github.com/ppuksi/singularr && cd singularr`
+2. `cp config.example.json config.json` and fill in `trackers[]`: name, Torznab URL, API key.
+3. `python3 -m singularr fetch` — pages the catalogue, then one `t=get` per release. Paced, resumable.
+4. `python3 -m singularr build` — ledger → SQLite with FTS5.
+5. `python3 -m singularr serve` and `python3 -m singularr key` — add that key and
+   `http://127.0.0.1:8895/torznab` to Prowlarr as a Torznab indexer.
+
+Python 3.10+, standard library only. No database server, no build step.
+
+## Configuration
+
+Necessary:
+
+| key | what |
+|---|---|
+| `trackers[].name` | short name, used for the ledger files and the guid |
+| `trackers[].torznab` | the tracker's Torznab endpoint |
+| `trackers[].api_key` | its API key |
+| `server.port` | the port the shim listens on (default 8895) |
+
+Everything else:
+
+| key | default | what |
+|---|---|---|
+| `trackers[].guid_prefix` | — | guid prefix stripped off to get the tracker's own id (`example-1234` → `1234`) |
+| `trackers[].categories` | `2000,3000,4000,5000,7000` | categories used to page the catalogue |
+| `trackers[].min_interval` | `0.52` | seconds between requests; the sweep stays inside the tracker's rate limit |
+| `trackers[].quota_reserve` | `3` | stop this many requests short of the limit and wait for the reset |
+| `server.host` | `127.0.0.1` | bind address; set the LAN or tailnet address only if Prowlarr runs on another host |
+| `qbittorrent.url` | — | only needed for `grab` |
+| `qbittorrent.category` | `singularr` | client category for grabbed torrents |
+| `qbittorrent.username_env` / `password_env` | `QBIT_USERNAME` / `QBIT_PASSWORD` | names of the env vars holding the client credentials |
+
+## API
+
+| route | what it returns |
+|---|---|
+| `/torznab/api?t=caps` | what this index offers |
+| `/torznab/api?t=search&q=` | release search over titles and file paths |
+| `/torznab/api?t=tvsearch&q=&season=&ep=` | the same, filtered through the episode table |
+| `/torznab/api?t=movie&q=&year=&imdbid=&tmdbid=` | the same, filtered by year and ids |
+| `/torznab/api?t=get&id=` | the tracker's `.torrent`, passed through |
+| `/api/search?q=` | release matches, each with the file rows that matched |
+| `/api/files?hash=` | every file of one release |
+| `POST /api/grab` | `{"site_id": "…", "pick": ["S03"], "dry_run": false}` |
+| `/api/stats` | index size, pack count, last build |
+
+`/api/*` needs the key from `python3 -m singularr key` — in an `X-Api-Key` header or an `apikey`
+query parameter. `dry_run: true` on a grab returns what would be taken and touches nothing.
+
+## Grab
+
+The media apps take a release whole or not at all, and refuse a multi-season pack outright. The
+pick happens here instead: the release is added to qBittorrent stopped, every file gets priority 0
+except the picked ones, then the torrent is resumed and the priorities are read back and verified.
+
+```bash
+python3 -m singularr grab --site 1234 --pick S03 --dry-run   # what would be taken
+python3 -m singularr grab --site 1234 --pick S03             # season 3 only, not the pack
+python3 -m singularr grab --site 1234                        # no picks = the whole release
+```
+
+A partial grab means the torrent will not complete. On a private tracker that can break the
+hit-and-run rules, so check them first; every partial grab says so in `policy_note`.
+
+## Ledger format
+
+`docs/PROTOCOL.md` — the record schema (`singularr/1`), what a snapshot and a delta look like, and
+the measured size of a real catalogue.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+12 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
+search, episode matching, padding excluded from size, the file API, the grab dry run, stats.
+
+## Limits
+
+- Indexing a tracker from its feed costs one `t=get` per release. A tracker that publishes a
+  ledger (snapshot + delta) removes that cost — that is what the format in `docs/PROTOCOL.md` is for.
+- `grab` needs qBittorrent 5.x and credentials in env; the seed-ratio call is best effort because
+  `torrents/setShareLimits` changed shape across 5.x.
+- No settings UI. Configuration is the JSON file.
+- Health numbers (seeders, peers, grabs) are a snapshot from the last catalogue pass.
+
+## Licence
+
+MIT.

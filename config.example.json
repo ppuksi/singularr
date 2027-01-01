@@ -1,0 +1,29 @@
+{
+  "db": "db/singularr.db",
+  "ledger_dir": "ledger",
+
+  "trackers": [
+    {
+      "name": "example",
+      "torznab": "https://tracker.example/torznab/api",
+      "api_key": "PUT-YOUR-TORZNAB-API-KEY-HERE",
+      "guid_prefix": "example-",
+      "categories": "2000,3000,4000,5000,7000",
+      "page_size": 100,
+      "min_interval": 0.52,
+      "quota_reserve": 3
+    }
+  ],
+
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8895
+  },
+
+  "qbittorrent": {
+    "url": "http://127.0.0.1:8080",
+    "category": "singularr",
+    "username_env": "QBIT_USERNAME",
+    "password_env": "QBIT_PASSWORD"
+  }
+}

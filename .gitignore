@@ -1,0 +1,23 @@
+# local configuration and state
+config.json
+db/
+ledger/
+*.db
+*.db-wal
+*.db-shm
+local_apikey.txt
+qbit_creds.json
+
+# logs
+*.log
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# editors / os
+.idea/
+.vscode/
+.DS_Store
