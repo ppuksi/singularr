@@ -81,8 +81,12 @@ def season_paths(cfg: Config, rel_id: int, season: int) -> list[str]:
         con.close()
 
 
-def apply_slice(cfg: Config, qb, info_hash: str, season: int, rel_id: int, info_name: str) -> str:
-    """Set filePrio 0 for everything except that season, verify, return a status line."""
+def apply_slice(cfg: Config, qb, info_hash: str, seasons: list[int], rel_id: int, info_name: str) -> str:
+    """Keep the files of EVERY requested season of this pack (multi-grab grows the selection).
+
+    The kept set comes from the requested seasons, never from the client's current priorities:
+    a freshly added torrent has priority 1 on all its files, so "keep what is already > 0" would
+    keep everything."""
     qbfiles = qb.files(info_hash)
     if not qbfiles:
         return "no files yet"
@@ -93,7 +97,11 @@ def apply_slice(cfg: Config, qb, info_hash: str, season: int, rel_id: int, info_
         if root and f["name"].startswith(root + "/"):
             by_name.setdefault(f["name"][len(root) + 1:], f)
 
-    want_paths = season_paths(cfg, rel_id, season)
+    want_paths: list[str] = []
+    for seas in sorted(set(seasons)):
+        for pth in season_paths(cfg, rel_id, seas):
+            if pth not in want_paths:
+                want_paths.append(pth)
     sel, missed = [], []
     for p in want_paths:
         f = by_name.get(p)
@@ -108,11 +116,12 @@ def apply_slice(cfg: Config, qb, info_hash: str, season: int, rel_id: int, info_
         return f"no season files matched ({len(want_paths)} wanted)"
 
     all_ids = [f["index"] for f in qbfiles]
+    sel = sorted(set(sel))
     qb.file_prio(info_hash, all_ids, 0)
     qb.file_prio(info_hash, sel, 1)
     check = {f["index"]: f["priority"] for f in qb.files(info_hash)}
     ok = all(check.get(i) == 1 for i in sel) and all(check.get(i) == 0 for i in all_ids if i not in sel)
-    return (f"ok: {len(sel)}/{len(all_ids)} files kept"
+    return (f"ok: seasons {sorted(set(seasons))} -> {len(sel)}/{len(all_ids)} files kept"
             + (f", {len(missed)} paths unmatched" if missed else "")
             + ("" if ok else " (priority readback mismatch)"))
 
@@ -133,7 +142,11 @@ def watch_once(cfg: Config, qb) -> int:
                               (row["info_hash"],)).fetchone()
             if not rel:
                 continue
-            status = apply_slice(cfg, qb, row["info_hash"], row["season"], rel["rel_id"], rel["info_name"])
+            # every season already applied for this pack stays kept (multi-grab grows it)
+            done_seasons = [r["season"] for r in con.execute(
+                "SELECT season FROM pending_slice WHERE info_hash=? AND applied=1", (row["info_hash"],))]
+            seasons = sorted(set(done_seasons) | {row["season"]})
+            status = apply_slice(cfg, qb, row["info_hash"], seasons, rel["rel_id"], rel["info_name"])
             print(f"   slice {row['site_id']} s{row['season']}: {status}", flush=True)
             if status.startswith("ok"):
                 con.execute("UPDATE pending_slice SET applied=1 WHERE info_hash=? AND season=?",

@@ -424,5 +424,66 @@ class LedgerRulesCase(unittest.TestCase):
         self.assertEqual(total, 0)
 
 
+class FakeQb:
+    """Just enough of the qBittorrent client for the slice watcher; fresh torrents start at
+    priority 1 on every file, which is what the real client does and what the union must ignore."""
+
+    def __init__(self, names: list[str]):
+        self._files = [{"index": i, "name": n, "size": 100, "priority": 1, "progress": 0.0}
+                       for i, n in enumerate(names)]
+
+    def torrents_by_hash(self, h):
+        return [{"hash": h}]
+
+    def files(self, h):
+        return [dict(f) for f in self._files]
+
+    def file_prio(self, h, ids, prio):
+        chosen = set(ids)
+        for f in self._files:
+            if f["index"] in chosen:
+                f["priority"] = prio
+
+
+class MultiGrabCase(unittest.TestCase):
+    """Two seasons taken from one pack: the selection grows, the earlier season stays kept."""
+
+    def test_second_season_keeps_the_first(self):
+        from singularr import slices
+        tmp = tempfile.mkdtemp(prefix="singularr-multigrab-")
+        cfg_path = pathlib.Path(tmp) / "config.json"
+        json.dump({"db": "db/singularr.db", "ledger_dir": "ledger", "trackers": [],
+                   "server": {"host": "127.0.0.1", "port": 1}}, cfg_path.open("w"))
+        cfg = cfgmod.load(cfg_path)
+        ledger = cfg.ledger_dir
+        ledger.mkdir(parents=True)
+        rec = {"schema": "singularr/1", "tracker": "example", "site_id": "1", "info_hash": "a" * 40,
+               "title": "Twin.Show.S01-S02.1080p", "info_name": "Twin.Show.S01-S02.1080p",
+               "added_at": 1790000000, "size": 300, "categories": ["5000", "105000"],
+               "selective_allowed": True,
+               "files": [["S01/Twin Show S01E01.mkv", 100], ["S01/Twin Show S01E02.mkv", 100],
+                         ["S02/Twin Show S02E01.mkv", 100]], "file_count": 3}
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(rec) + "\n")
+        run_build(cfg, log=lambda *a: None)
+
+        qb = FakeQb(["Twin.Show.S01-S02.1080p/S01/Twin Show S01E01.mkv",
+                     "Twin.Show.S01-S02.1080p/S01/Twin Show S01E02.mkv",
+                     "Twin.Show.S01-S02.1080p/S02/Twin Show S02E01.mkv"])
+
+        slices.record_intent(cfg, "a" * 40, 1, "1")
+        self.assertEqual(slices.watch_once(cfg, qb), 1)
+        prios = {f["name"].split("/")[-1]: f["priority"] for f in qb.files("a" * 40)}
+        self.assertEqual(prios["Twin Show S01E01.mkv"], 1)
+        self.assertEqual(prios["Twin Show S01E02.mkv"], 1)
+        self.assertEqual(prios["Twin Show S02E01.mkv"], 0, "season 2 must stay off after an S01 grab")
+
+        slices.record_intent(cfg, "a" * 40, 2, "1")
+        self.assertEqual(slices.watch_once(cfg, qb), 1)
+        prios = {f["name"].split("/")[-1]: f["priority"] for f in qb.files("a" * 40)}
+        self.assertEqual(prios, {"Twin Show S01E01.mkv": 1, "Twin Show S01E02.mkv": 1,
+                                 "Twin Show S02E01.mkv": 1},
+                         "the second season must grow the selection, not replace it")
+
+
 if __name__ == "__main__":
     unittest.main()

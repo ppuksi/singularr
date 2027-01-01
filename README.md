@@ -18,7 +18,8 @@ every `.torrent` still comes from the tracker with your own passkey.
 - Ledger importer for compressed snapshots and deltas: `.ndjson`, `.ndjson.xz`, `.ndjson.gz`,
   applied in edition order, with `removals` deleting a release everywhere it is stored.
 - Season slices: `tvsearch&season=` on a multi-season pack answers with a single-season release,
-  and the grab path downloads only that season's files.
+  and the grab path downloads only that season's files. A second season taken from the same pack
+  grows the selection: earlier seasons stay kept, the new one joins them.
 - `selective_allowed` is enforced: a part-grab of a release the tracker did not mark is refused.
 - File API: `/api/search` returns the matching file rows, `/api/files?hash=` lists one release.
 - Grab: take only the files you pick out of a pack (`add stopped` → `filePrio` 0/1 → resume → verify).
@@ -117,10 +118,10 @@ its files, episodes, health row and search entry.
 python3 -m unittest discover -s tests -v
 ```
 
-18 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
+19 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
 search, episode matching, padding excluded from size, the file API, the grab dry run, stats;
 plus xz snapshot + delta removals, path indexing past 400 files per release, exact-path selection,
-`selective_allowed` enforcement and the multi-season slice.
+`selective_allowed` enforcement, the multi-season slice and a two-season multi-grab.
 
 ## Limits
 
@@ -128,6 +129,11 @@ plus xz snapshot + delta removals, path indexing past 400 files per release, exa
   ledger (snapshot + delta) removes that cost — that is what the format in `docs/PROTOCOL.md` is for.
 - `grab` needs qBittorrent 5.x and credentials in env; the seed-ratio call is best effort because
   `torrents/setShareLimits` changed shape across 5.x.
+- qBittorrent 5.3 answers HTTP 409 to a duplicate add. A second season from the same pack is not
+  re-added: the watcher grows the selection on the torrent already in the client (which is the
+  picker's behaviour too). An arr that tries to add the same hash again sees that 409 in its
+  history, so the season imported by that grab may need a manual import or a
+  `DownloadedEpisodesScan` command.
 - No settings UI. Configuration is the JSON file.
 - Health numbers (seeders, peers, grabs) are a snapshot from the last catalogue pass.
 
