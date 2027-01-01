@@ -126,9 +126,11 @@ hit-and-run rules, so check them first; every partial grab says so in `policy_no
 `docs/PROTOCOL.md` — the record schema (`singularr/1`), what a snapshot and a delta look like, and
 the measured size of a real catalogue.
 
-`docs/OPEN-ITEMS.md` — the known gaps that are design-level, not bugs (edition identity and signing,
-tombstones, `selective_allowed` ownership, v2 hashes, the key in enclosure URLs, the prototype),
-each with what "done" would look like, so they can be picked up or dropped without re-deriving.
+`docs/OPEN-ITEMS.md` — the known gaps that are design-level, not bugs (15 items: edition identity and
+signing, tombstones, `selective_allowed` ownership, v2 hashes, the key in enclosure URLs, cross-tracker
+identity, catalogue reconciliation, applied-edition state, category names, migration, padding, health
+TTL, the missing ledger producer, the prototype), each with what "done" would look like, so they can
+be picked up, argued about or dropped without re-deriving.
 
 Files live under `ledger_dir` (default `ledger/`); `build` walks it recursively:
 
@@ -137,7 +139,8 @@ Files live under `ledger_dir` (default `ledger/`); `build` walks it recursively:
 | `snapshot-YYYY-MM-DD.ndjson.xz` | full catalogue |
 | `delta-YYYY-MM-DD.ndjson.xz` | changed records plus `{"removals": [info_hash, …]}` |
 
-Order is by the date in the name, snapshot before delta on the same day. A record already in the
+Order: rank first (every `snapshot-*` / `index-*` file applies before every `delta-*`), then by the
+date inside the name. A record already in the
 database with the same file list updates its mutable fields; a record with a different file list
 for the same info hash is a conflict and is not applied; a `removals` entry deletes the release,
 its files, episodes, health row and search entry.

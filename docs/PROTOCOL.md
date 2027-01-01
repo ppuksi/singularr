@@ -64,8 +64,8 @@ Same record shape, plus a removals list for deleted releases:
 File lists are immutable for a given info hash, so a delta is additive except for removals. A
 client that holds the previous edition never has to re-read a release it already has.
 
-Edition order matters: a client applies files by the date in the filename, snapshot before delta on
-the same day. A removal deletes the release together with its file rows, episode rows, health and
+Edition order matters: rank first — every snapshot file (`snapshot-*` or `index-*`) applies before
+every delta — then by the date in the filename within each rank. A removal deletes the release together with its file rows, episode rows, health and
 search entry. A record that reappears with the same info hash and a different file list is a
 conflict — it is reported and not applied, because the file list cannot change for one info hash.
 

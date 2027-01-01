@@ -1,111 +1,185 @@
 # Open items — known gaps, not bugs
 
-Everything here is known, was found by the audit rounds (see `docs/AUDIT.md` history in the commit
-log: v0.4.0 … v0.5.0), and was left deliberately because it is a **design decision** or a
-**tracker-side contract** rather than a defect in this code. Each item states what is missing, what
-breaks today because of it, and what "done" would look like — so it can be picked up, or dropped,
-without re-deriving it.
+Everything here is known. It was found during the audit rounds behind **v0.4.0 – v0.5.1** (see the
+commit log) and is left open deliberately: it is a **design decision**, a **tracker-side contract**,
+or something for the tracker admins to think about — not a defect in this code.
 
-Status line per item: **open** (nothing done), **partial** (client half exists), **tracker-side**
-(the client can only prepare for it).
+Each item states what is missing, what breaks today because of it, and what "done" would look like,
+so it can be picked up, argued about, or dropped without re-deriving it.
+
+Status per item: **open** · **partial** (a client half exists) · **tracker-side** (the client can
+only prepare for it).
 
 ---
 
 ## 1. Edition identity — no `seq`, parent hash or record count — **open**
 
-Today editions are ordered by the date in the filename and then by rank (snapshot before delta).
-Nothing in a ledger file proves it is the next one: a dropped, re-ordered or duplicated delta is
-invisible to the client.
+Edition order is decided by the filename: rank first (every `snapshot-*` / `index-*` file before
+every `delta-*`), then by the date inside the name. Nothing in an edition proves it follows the
+previous one, and `docs/PROTOCOL.md` has no header record at all.
 
-- What is missing: `seq` (monotonic), `prev` (hash of the previous edition), `records` (record
-  count), `edition_id`.
-- What breaks today: a client that misses one delta silently indexes a stale picture, and a
-  mislabelled file can reorder history.
-- Done looks like: a header record in every ledger file; `build` refuses an edition whose `prev`
-  does not match the last applied one and reports the gap.
-- Code: `singularr/build.py` (`ledger_files`, `iter_ledger`), `docs/PROTOCOL.md` (header section).
+- What is missing: `seq` (monotonic), `prev` (digest of the previous edition), `records` (count),
+  `edition_id`.
+- What breaks today: a client that misses one delta indexes a stale picture with no way to notice;
+  a mislabelled or renamed file silently reorders history.
+- Done looks like: a header record in every edition; `build` refuses an edition whose `prev` does not
+  match the last applied one and reports the gap.
+- Code: `singularr/build.py` (`ledger_files`, `ingest`), `docs/PROTOCOL.md`.
 
 ## 2. No signature or checksum per edition — **open** — tracker-side
 
-Integrity currently rests on the info hashes inside the records, which the publisher chooses.
-An edition can be altered in transit without any client noticing.
+Integrity rests on the info hashes inside the records, which the publisher chooses. An edition can be
+altered in transit unnoticed.
 
-- What is missing: a SHA-256 of the file, published out of band (or a detached signature made by
-  the tracker's key).
-- Done looks like: `fetch`/`build` verifies a sidecar digest before applying an edition; the
-  protocol states where the digest comes from.
-- Code: none yet. Needs a decision on the trusting root: tracker key file, HTTPS-only, or an
-  out-of-band digest list.
+- What is missing: a SHA-256 of the file, published out of band or as a detached signature from the
+  tracker's key.
+- Done looks like: `fetch`/`build` verifies a sidecar digest before applying an edition; the protocol
+  says where the digest comes from (tracker key, HTTPS-only, digest list).
+- Code: none yet.
 
-## 3. No tombstone / re-appearance rule — **open**
+## 3. No tombstone or re-appearance rule — **open**
 
-`removals` only helps a client that already indexed the release. A client that joins later never
-learns the release existed; a release removed and later re-published has no defined behaviour.
+`removals` only helps a client that already indexed the release, and removals are not persisted.
 
-- What is missing: retention for tombstones (how long a removal is remembered), and a rule for a
-  release that comes back (same info hash after a removal).
-- What breaks today: a re-import of an older snapshot resurrects a release a newer delta removed;
-  re-publishing the same release is indistinguishable from a correction.
-- Done looks like: the protocol names a retention window and the client keeps tombstones for that
-  window; `build` treats a post-removal insert as a new record, not a conflict.
+- What breaks today: rank-first order means an old snapshot can no longer undo a newer delta inside
+  one ledger, but a client that never saw the delta, or that drops a delta during a rotation, keeps
+  the release as live. A release removed and later re-published has no defined behaviour: the same
+  info hash after a removal is indistinguishable from a correction.
+- What is missing: a tombstone table with a retention window, and a rule for re-appearance.
+- Done looks like: the protocol names the retention window; the client keeps tombstones for it; a
+  post-removal insert is treated as new, not as a conflict.
+- Code: `singularr/build.py` (`_delete_release`, `SCHEMA`).
 
-## 4. `selective_allowed` is not the tracker's field yet — **partial**
+## 4. `selective_allowed` is the client's guess, not the tracker's field — **partial**
 
-The field is described in `docs/PROTOCOL.md` as a per-release permission from the tracker, but the
-client-side `records.build_record()` invents it (`file_count > 1`). A publisher that never fills it
-in gets the client's guess.
+`docs/PROTOCOL.md` describes `selective_allowed` as a per-release permission from the tracker. No
+tracker publishes it yet, so `records.build_record()` invents it (`len(media) > 1`): every release
+with more than one media file is guessed selective.
 
-- What is missing: the tracker publishing `selective_allowed` per release, and — if the tracker
-  wants the H&R exemptions already discussed — a way to express more than one bit (currently the
-  protocol text names several shapes, the record carries one boolean).
+- What is missing: the tracker sending the field per release — and, if the H&R policy differs, a way
+  to express more than one bit (the protocol text names several shapes; the record carries one
+  boolean).
 - Done looks like: the record carries `selective_allowed` from the tracker plus (optionally)
-  `shared_policy: "exempt" | "min_seed" | "none"`; `records.build_record` stops guessing when the
-  field is present.
-- Code: `singularr/records.py` (`build_record`), `singularr/grab.py` (the policy check).
+  `policy: "exempt" | "min_seed" | "none"`; `build_record` stops guessing when the field is present.
+- Code: `singularr/records.py` (`build_record`), `singularr/grab.py`, `singularr/server.py`.
 
 ## 5. v2 / hybrid hashes documented, only v1 computed — **partial**
 
 `docs/PROTOCOL.md` says an info hash is 40 or 64 hex characters. `bencode.info_hash()` computes the
-v1 SHA-1 over a **re-encode** of the parsed dict, so a hybrid torrent (or a torrent whose info dict
-has a non-canonical key order) is hashed differently from what the tracker published.
+v1 SHA-1 **over a re-encode** of the parsed dict: there is no v2 path (no truncated SHA-256), and
+the original info bytes are never hashed.
 
-- What is missing: hashing the original `info` bytes (span of the bencode blob) instead of a
-  re-encode, and a documented decision for v2 (truncated SHA-256 of the info dict, or v1-only with
-  hybrid torrents identified by their v1 hash).
-- Done looks like: `info_hash` identical to the tracker for hybrid torrents; a test with a
-  generated hybrid torrent.
+- What breaks today: a hybrid torrent, or one whose info dict has a non-canonical key order, hashes
+  differently here than at the tracker.
+- Done looks like: `info_hash` identical to the tracker's for hybrid torrents (hash the `info` byte
+  span from the blob instead of re-encoding); a stated decision for v2; a test with a generated
+  hybrid torrent.
 - Code: `singularr/bencode.py` (`bdecode`, `info_hash`, `parse_torrent`).
 
-## 6. The local key rides in every enclosure URL — **tracker-admin decision**
+## 6. The local key rides in every enclosure URL — **open — code choice**
 
-`item_xml()` builds `.../torznab/api?t=get&id=N&tracker=T&apikey=<local key>`; any client that can
-read the feed reads the key. Log redaction (`server.py:log_message`) protects the server's stdout,
-not the client's copy.
+`item_xml()` builds `.../torznab/api?t=get&id=N&tracker=T&apikey=<local key>`, so any client that can
+read the feed can read the key. Log redaction (`server.py` `log_message`) protects the server's
+stdout, not the client's copy.
 
-- Background: this is how Torznab works; Prowlarr/Sonarr expect a keyed download URL. The real
-  question is whether the deployment binds the shim to a LAN address only (as the private one
-  does) — that is a deployment choice, not a code defect.
-- Options: bind to a LAN/tailnet address (documented in the README config table), or proxy the
-  download through a header-authenticated hop (Prowlarr supports custom headers, Sonarr does not
-  always).
-- Done looks like: either a documented LAN-only deployment note, or a download URL that carries an
-  opaque download id instead of the key (needs a token table in `meta`).
+- This is a decision made in code, not a tracker-side matter. Binding the shim to a LAN/tailnet
+  address (documented in the README) is a mitigation, not the root fix.
+- Options: a download URL carrying an opaque download id (needs a token table in `meta`), or
+  certificate/header auth where the arr supports it.
+- Done looks like: the enclosure URL no longer contains the API key, and the feed is still usable by
+  Prowlarr.
+- Code: `singularr/server.py` (`item_xml`).
 
-## 7. The private prototype still diverges from this repo — **open** — to delete
+## 7. Releases are never removed when the catalogue changes — **open**
 
-`/home/pasip/work/singularr` is a working prototype written before this repo (live FileIPlay index:
-scraper, DB builder, shim, grab). It was patched piecemeal during the audit rounds, but it still
-differs: no key on `/api/*` on its side (it is LAN-bound), `scrape_fip.py` has its own paging and
-rate-limit state (`ledger/ratelimit.json`), and `build_db.py` is a different implementation of the
-same DB.
+`fetch` only adds releases it has not seen and marks a release dead when `t=get` returns 404. A
+release that vanishes from the catalogue, or whose title / categories / ids change there, is never
+reconciled.
 
-- Plan: keep it running for the live Prowlarr/arr stack, but treat the repo as the product. When
-  the ledger import replaces the live scrape (tracker-side snapshots), delete the prototype and run
-  the repo instead.
-- Risk while both exist: a fix can land in one place only (that happened several times before the
-  audit; `docs/PROTOCOL.md` + the repo are the source of truth).
-- Code to delete when the time comes: `scrape_fip.py`, `build_db.py`, `singularr_torznab.py`,
-  `grab.py`, `slices.py`, `verify.py` under `/home/pasip/work/singularr/`.
+- What breaks today: removed releases stay searchable; tracker-side metadata edits never reach the
+  index.
+- Done looks like: a catalogue diff that emits `removals` for missing ids and updates for changed
+  attributes — or a protocol statement that only a tracker ledger may change or remove a release.
+- Code: `singularr/fetch.py` (catalogue pass).
+
+## 8. Cross-tracker identity collision — **open**
+
+`releases.info_hash` is globally `UNIQUE`, while `docs/PROTOCOL.md` calls the info hash "the dedupe
+key across trackers". `removals` deletes by info hash with no tracker scope.
+
+- What breaks today: the same release indexed from two trackers either collides (one row wins) or
+  one tracker's `removals` deletes the other's row.
+- Done looks like: the key is `(tracker, info_hash)` and `removals` are scoped to the edition's
+  tracker — or the protocol says each tracker publishes its own ledger and hashes are not global.
+- Code: `singularr/build.py` (`SCHEMA`, `_delete_release`).
+
+## 9. No applied-edition state and no compaction — **open**
+
+`build` re-reads every ledger file on every run; `meta` keeps only `last_build`, `schema_version`.
+
+- What breaks today: build cost grows with the whole history, and rotating or compacting older
+  snapshots is undefined.
+- Done looks like: applied edition ids/digests in `meta`, skipped on the next build; a stated
+  compaction cadence in the protocol.
+- Code: `singularr/build.py` (`ingest`, `run_build`).
+
+## 10. Category names — **open** — tracker-side
+
+`docs/PROTOCOL.md` recommends the ledger carry category names; it does not. `caps_xml` hardcodes five
+buckets and `cat_site` is stored unnamed.
+
+- Done looks like: a category table in the ledger (id → name) and `caps` exposing the tracker's names.
+- Code: `singularr/server.py` (`caps_xml`), `singularr/build.py`.
+
+## 11. Schema migration rule — **open**
+
+`run_build` writes `schema_version` but only warns when an existing DB carries another value, and a
+record in a newer schema is skipped one by one — so a whole edition can land as `skipped` without
+anyone noticing.
+
+- Done looks like: fail fast on an edition whose schema is unknown; document rebuild-vs-migrate.
+- Code: `singularr/build.py` (`run_build`, `_ingest_record`), `singularr/__main__.py`.
+
+## 12. Padding / size semantics — **open** — tracker-side
+
+`docs/PROTOCOL.md` says the ledger "should say once which number it publishes", but never does. The
+client strips `.pad/` files from `size` while `size_feed` keeps the number the tracker feed published.
+
+- Done looks like: the protocol fixes `size` = padding-excluded and says how `size_feed` reconciles.
+- Code: `singularr/records.py` (`is_pad`, `payload`), `singularr/build.py` (`size_feed`).
+
+## 13. Health freshness has no TTL — **open**
+
+`refresh_health` overwrites seeders/peers/grabs from the catalogue, but a release that stops
+appearing in a catalogue keeps its last numbers forever.
+
+- Done looks like: a `max_health_age`; rows older than that are dropped instead of advertising stale
+  seeders to the arrs.
+- Code: `singularr/build.py` (`refresh_health`).
+
+## 14. No ledger producer in this repo — **open** — tracker-side
+
+The code consumes a ledger; nothing here emits one. A tracker needs its own exporter (it already has
+the catalogue and the `.torrent` file lists).
+
+- Done looks like: a small exporter (or a documented exporter contract) turning a catalogue + info
+  dicts into `snapshot-*` / `delta-*` editions with `seq` / `prev` / `records`.
+- Code: none yet.
+
+## 15. The private prototype still diverges from this repo — **open** — to delete
+
+`/home/pasip/work/singularr` is a working prototype written before this repo. It was patched
+piecemeal during the audit rounds but still differs: its GET `/api/stats|search|files` have no key
+(it is LAN-bound), its log lines are not redacted, `scrape_fip.py` has its own paging and a separate
+`ledger/ratelimit.json`, and `build_db.py` is a different implementation of the same DB (extra
+`created_by`, no `private` / `piece_length` columns).
+
+- Plan: keep it running for the live stack, treat this repo as the product, and delete the prototype
+  once the ledger import replaces the live scrape.
+- Risk while both exist: a fix lands in one place only (that happened several times before the
+  audit). `docs/PROTOCOL.md` + this repo are the source of truth.
+- Files to delete then: `scrape_fip.py`, `build_db.py`, `singularr_torznab.py`, `grab.py`,
+  `slices.py`, `verify.py` under `/home/pasip/work/singularr/`.
 
 ---
 
@@ -113,11 +187,13 @@ same DB.
 
 | item | where |
 |---|---|
-| ledger order: rank first, then date (snapshot always before a delta) | v0.5.0 `build.ledger_files` |
+| ledger order: rank first (every snapshot before any delta), then date | v0.5.0 `build.ledger_files` |
 | record identity = path list + sizes; `private` / `piece_length` tracked | v0.5.0 `build._ingest_record` |
 | chunks excluded from ledger editions; `fetch` writes `delta-<tracker>-<ts>.ndjson` | v0.5.0 |
-| malformed ledger lines skipped, records inside a savepoint, counts surfaced | v0.4.0 / v0.5.0 |
-| slice read-back honesty, intent idempotency, expired intents | v0.4.0 … v0.5.0 |
+| malformed ledger lines skipped, records in a savepoint, counts surfaced | v0.4.0 / v0.5.0 |
+| slice read-back honesty, intent idempotency, expired intents rejected | v0.4.0 … v0.5.0 |
 | `/api/*` key, constant-time compare, log redaction, no Host reflection | v0.4.0 / v0.5.0 |
 | bencode depth / length / trailing-bytes limits | v0.4.0 / v0.5.0 |
-| `schema_version` in `meta` | b77ab57 |
+| `schema_version` in `meta` (warn on mismatch) | v0.5.0 |
+| catalogue paging without `<total>` | v0.4.0 |
+| `qbproxy`: honest failure, no expired intents, token prefix option | v0.5.0 |
