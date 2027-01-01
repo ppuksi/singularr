@@ -21,6 +21,11 @@ every `.torrent` still comes from the tracker with your own passkey.
   and the grab path downloads only that season's files. A second season taken from the same pack
   grows the selection: earlier seasons stay kept, the new one joins them. A pack the tracker did
   not mark `selective_allowed` is **not** sliced: it is offered whole, never as a part-grab.
+- Ledger order is **rank first, then date**: every snapshot applies before any delta, so a delta
+  dated before its snapshot cannot be undone by a later snapshot. `fetch` names its edition
+  `delta-<tracker>-<ts>.ndjson` (two trackers can fetch in the same second).
+- A delta that changes `private` or `piece_length`, or a file size, updates the release; a record is
+  re-ingested only when the whole mutable field set matches.
 - `selective_allowed` is enforced everywhere a part is taken: `POST /api/grab`, the CLI and the
   season-slice path (a slice intent is only recorded for a selective pack, and only for a season
   the pack actually holds). `force` overrides on the grab path.
@@ -28,9 +33,12 @@ every `.torrent` still comes from the tracker with your own passkey.
   but whose files differ is a conflict — reported, not applied. A record whose paths match but whose
   other fields changed (categories, ids, page URL, `selective_allowed`) updates the release.
 - A malformed ledger line is skipped and counted, not fatal; the build commits per ledger file.
+  Each record is applied inside a SQLite savepoint: a record that fails halfway rolls back its own
+  removals, its counters and the in-memory index, so nothing half-applies.
 - File API: `/api/search` returns the matching file rows, `/api/files?hash=` lists one release.
 - Grab: take only the files you pick out of a pack (`add stopped` → `filePrio` 0/1 → resume → verify).
-- qBittorrent proxy (`server.qb_proxy_port`, optional): lets an arr add the same pack again for a
+- qBittorrent proxy (`server.qb_proxy_port`, optional; `qbittorrent.proxy_token` locks it to a path
+  prefix): lets an arr add the same pack again for a
   later season. The duplicate is recognised by info hash **before** the client sees it: the season
   selection is grown on the torrent already there and the proxy answers `200 Ok.` instead of
   qBittorrent's `409 Conflict`, so the arr keeps its queue item and imports normally. Point the
@@ -73,6 +81,7 @@ Everything else:
 | `server.host` | `127.0.0.1` | bind address; set the LAN or tailnet address only if Prowlarr runs on another host |
 | `server.public_url` | — | the URL clients call back. Defaults to `http://<host>:<port>`; the request's `Host` header is never trusted, because the Torznab links carry the local key |
 | `qbittorrent.url` | — | only needed for `grab` |
+| `qbittorrent.proxy_token` | — | optional: when set, the qB proxy only answers under `/t/<token>/...` (give the arr that `urlBase`) |
 | `qbittorrent.category` | `singularr` | client category for grabbed torrents |
 | `qbittorrent.username_env` / `password_env` | `QBIT_USERNAME` / `QBIT_PASSWORD` | names of the env vars holding the client credentials |
 
@@ -135,7 +144,7 @@ its files, episodes, health row and search entry.
 python3 -m unittest discover -s tests -v
 ```
 
-31 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
+44 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
 search, episode matching, padding excluded from size, the file API, the grab dry run, stats;
 plus xz snapshot + delta removals, path indexing past 400 files per release, exact-path selection,
 `selective_allowed` enforcement, the multi-season slice, a two-season multi-grab, the

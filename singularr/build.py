@@ -160,7 +160,9 @@ def ledger_files(cfg: Config) -> list[pathlib.Path]:
         # PROTOCOL names the snapshot `index-YYYY-MM-DD.ndjson.xz`; accept both spellings so a
         # same-day snapshot always lands before its delta
         rank = 0 if ("snapshot" in low or low.startswith("index-")) else 1 if "delta" in low else 2
-        return (date, rank, p.name)
+        # rank first: EVERY snapshot applies before ANY delta, then each in date order. A delta
+        # dated before its snapshot must not be undone by a later snapshot that resurrects removals.
+        return (rank, date, p.name)
 
     return sorted(found, key=order)
 
@@ -198,7 +200,8 @@ def _insert_release(con: sqlite3.Connection, rec: dict) -> int:
          rec.get("added_at"), sum(s for _, s in files), parent, child, rec.get("imdb"),
          rec.get("tmdb"), rec.get("page_url"), len(files), 0,
          1 if rec.get("selective_allowed") else 0, int(rec.get("private") or 0),
-         rec.get("piece_length"), rec.get("source_tag"), rec.get("seen_at")))
+         rec.get("piece_length"), rec.get("source_tag"),
+         rec.get("seen_at") or int(time.time())))
     rel_id = cur.lastrowid
 
     media = 0
@@ -225,11 +228,13 @@ def _update_release(con: sqlite3.Connection, rel_id: int, rec: dict) -> None:
     parent, child = records.categories_of(rec.get("categories") or [])
     con.execute(
         """UPDATE releases SET title=?, info_name=?, added_at=?, cat_parent=?, cat_site=?,
-               imdb=?, tmdb=?, page_url=?, selective_allowed=?, source_tag=?
+               imdb=?, tmdb=?, page_url=?, selective_allowed=?, source_tag=?, private=?,
+               piece_length=?
            WHERE rel_id=?""",
         (rec["title"], rec.get("info_name"), rec.get("added_at"), parent, child,
          rec.get("imdb"), rec.get("tmdb"), rec.get("page_url"),
-         1 if rec.get("selective_allowed") else 0, rec.get("source_tag"), rel_id))
+         1 if rec.get("selective_allowed") else 0, rec.get("source_tag"),
+         int(rec.get("private") or 0), rec.get("piece_length"), rel_id))
     rows = con.execute("SELECT path FROM files WHERE rel_id=? ORDER BY idx", (rel_id,)).fetchall()
     _upsert_fts(con, rel_id, rec["title"], [r["path"] for r in rows])
 
@@ -251,10 +256,23 @@ def ingest(con: sqlite3.Connection, files: list[pathlib.Path], rebuild: bool = F
 
     for path in files:
         for rec in iter_ledger(path, errors):
+            before_stats, before_conflicts, before_known = dict(stats), len(conflicts), dict(known)
+            con.execute("SAVEPOINT rec")
             try:
                 _ingest_record(con, rec, known, stats, conflicts)
             except Exception as e:  # noqa: BLE001 — one bad record must not lose the file
+                # a record is all-or-nothing: a malformed release must not keep its removals, and
+                # the counters and the in-memory index must not keep what the database rolled back
+                con.execute("ROLLBACK TO rec")
+                con.execute("RELEASE rec")
+                stats.clear()
+                stats.update(before_stats)
+                del conflicts[before_conflicts:]
+                known.clear()
+                known.update(before_known)
                 errors.append(f"{path.name}: {type(e).__name__}: {e}")
+            else:
+                con.execute("RELEASE rec")
         # commit per ledger file: a crash later does not roll back what this file already added
         con.commit()
 
@@ -282,25 +300,29 @@ def _ingest_record(con: sqlite3.Connection, rec: dict, known: dict, stats: dict,
         rel_id = known[ih]
         stored = con.execute(
             "SELECT file_count, size, title, info_name, added_at, cat_parent, cat_site, imdb, "
-            "tmdb, page_url, selective_allowed, source_tag FROM releases WHERE rel_id=?",
-            (rel_id,)).fetchone()
+            "tmdb, page_url, selective_allowed, source_tag, private, piece_length "
+            "FROM releases WHERE rel_id=?", (rel_id,)).fetchone()
         payload = records.payload(rec["files"])
         stored_paths = sorted(r["path"] for r in con.execute(
             "SELECT path FROM files WHERE rel_id=?", (rel_id,)))
         payload_paths = sorted(p for p, _ in payload)
-        # identity is the PATH LIST, not just a count and a total: a different list under
-        # one info hash is a conflict, reported and not applied
-        if stored_paths != payload_paths:
+        stored_sizes = sorted(tuple(r) for r in con.execute(
+            "SELECT path, size FROM files WHERE rel_id=?", (rel_id,)))
+        # identity is the PATH LIST (and its sizes), not just a count and a total: a different
+        # list under one info hash is a conflict, reported and not applied
+        if stored_paths != payload_paths or stored_sizes != sorted(tuple(p) for p in payload):
             stats["conflicts"] += 1
             conflicts.append((ih, rec.get("site_id"), len(stored_paths), len(payload_paths)))
             return
         parent, child = records.categories_of(rec.get("categories") or [])
         want = (rec.get("title"), rec.get("info_name"), rec.get("added_at"), parent, child,
                 rec.get("imdb"), rec.get("tmdb"), rec.get("page_url"),
-                1 if rec.get("selective_allowed") else 0, rec.get("source_tag"))
+                1 if rec.get("selective_allowed") else 0, rec.get("source_tag"),
+                int(rec.get("private") or 0), rec.get("piece_length"))
         have = (stored["title"], stored["info_name"], stored["added_at"], stored["cat_parent"],
                 stored["cat_site"], stored["imdb"], stored["tmdb"], stored["page_url"],
-                stored["selective_allowed"], stored["source_tag"])
+                stored["selective_allowed"], stored["source_tag"], stored["private"],
+                stored["piece_length"])
         if have == want:
             stats["unchanged"] += 1
             return
@@ -340,10 +362,13 @@ def refresh_health(con: sqlite3.Connection, catalogue_files: list[pathlib.Path])
                             WHERE info_hash = (SELECT info_hash FROM releases WHERE site_id=?{tq})""",
                         (int(first("seeders") or 0), int(first("peers") or 0),
                          int(first("grabs") or 0), now, sid) + tp)
-            con.execute("""INSERT OR IGNORE INTO health (info_hash, seeders, peers, grabs, refreshed_at)
-                           SELECT info_hash, ?, ?, ?, ? FROM releases WHERE site_id=?""",
+            con.execute(f"""INSERT OR IGNORE INTO health (info_hash, seeders, peers, grabs,
+                                                           refreshed_at)
+                            SELECT info_hash, ?, ?, ?, ? FROM releases WHERE site_id=?{tq}""",
                         (int(first("seeders") or 0), int(first("peers") or 0),
-                         int(first("grabs") or 0), now, sid))
+                         int(first("grabs") or 0), now, sid) + tp)
+    # a health row for a release that is gone is stale: drop it with the release
+    con.execute("DELETE FROM health WHERE info_hash NOT IN (SELECT info_hash FROM releases)")
     con.commit()
     return con.execute("SELECT COUNT(*) FROM health").fetchone()[0]
 
@@ -365,11 +390,14 @@ def run_build(cfg: Config, rebuild: bool = False, log=print) -> dict:
     s = res["stats"]
     log(f"ledger files: {len(files)} | records {s['records']} | inserted {s['inserted']} "
         f"| updated {s['updated']} | unchanged {s['unchanged']} | removed {s['removed']} "
-        f"| conflicts {s['conflicts']}")
+        f"| conflicts {s['conflicts']} | skipped {s['skipped']}")
+    if res.get("errors"):
+        log(f"  SKIPPED records: {res['errors'][:5]}")
     if res["conflicts"]:
         log(f"  CONFLICTS (same info hash, different file list): {res['conflicts'][:10]}")
     log(f"db: {tot:,} releases ({packs:,} multi-media), {fcount:,} files, {size/1e12:.2f} TB, "
         f"health {n_health:,}, build {time.time()-t0:.1f}s")
     return {"releases": tot, "files": fcount, "packs": packs, "bytes": size,
             "health": n_health, "conflicts": s["conflicts"], "removed": s["removed"],
-            "updated": s["updated"], "inserted": s["inserted"]}
+            "updated": s["updated"], "inserted": s["inserted"], "skipped": s["skipped"],
+            "errors": res.get("errors") or []}

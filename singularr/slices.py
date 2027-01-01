@@ -126,14 +126,20 @@ def apply_slice(cfg: Config, qb, info_hash: str, seasons: list[int], rel_id: int
     all_ids = [f["index"] for f in qbfiles]
     sel = sorted(set(sel))
     qb.file_prio(info_hash, all_ids, 0)
-    qb.file_prio(info_hash, sel, 1)
+    try:
+        qb.file_prio(info_hash, sel, 1)
+    except Exception:
+        # the selection call failed after everything was zeroed: restore the files rather than
+        # leave the torrent with every file at priority 0
+        qb.file_prio(info_hash, all_ids, 1)
+        raise
     check = {f["index"]: f["priority"] for f in qb.files(info_hash)}
     ok = all(check.get(i) == 1 for i in sel) and all(check.get(i) == 0 for i in all_ids if i not in sel)
-    if not ok:
-        # never start with "ok": the caller marks the intent applied only on a clean readback
-        return (f"readback mismatch: seasons {sorted(set(seasons))} -> {len(sel)}/{len(all_ids)} "
-                f"files kept" + (f", {len(missed)} paths unmatched" if missed else ""))
-    return (f"ok: seasons {sorted(set(seasons))} -> {len(sel)}/{len(all_ids)} files kept"
+    # "ok" only when every wanted path was matched AND the read-back is clean: an unmatched path
+    # means the wanted episode was NOT enabled, so the intent must stay pending
+    bad = (not ok) or bool(missed)
+    head = "readback mismatch" if not ok else ("unmatched paths" if missed else "ok")
+    return (f"{head}: seasons {sorted(set(seasons))} -> {len(sel)}/{len(all_ids)} files kept"
             + (f", {len(missed)} paths unmatched" if missed else ""))
 
 
@@ -157,11 +163,16 @@ def watch_once(cfg: Config, qb) -> int:
             done_seasons = [r["season"] for r in con.execute(
                 "SELECT season FROM pending_slice WHERE info_hash=? AND applied=1", (row["info_hash"],))]
             seasons = sorted(set(done_seasons) | {row["season"]})
-            status = apply_slice(cfg, qb, row["info_hash"], seasons, rel["rel_id"], rel["info_name"])
+            try:
+                status = apply_slice(cfg, qb, row["info_hash"], seasons, rel["rel_id"], rel["info_name"])
+            except Exception as e:  # noqa: BLE001 — one row must not abort the whole pass
+                status = f"error: {type(e).__name__}: {e}"
+                con.commit()
             print(f"   slice {row['site_id']} s{row['season']}: {status}", flush=True)
             if status.startswith("ok"):
                 con.execute("UPDATE pending_slice SET applied=1 WHERE info_hash=? AND season=?",
                             (row["info_hash"], row["season"]))
+                con.commit()          # commit per row: a later failure cannot roll this back
                 done += 1
         con.commit()
     finally:

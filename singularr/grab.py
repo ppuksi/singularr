@@ -142,15 +142,22 @@ def _qb_from_cfg(cfg: Config) -> Qb:
     return Qb(qbc["url"], user, pw).login()
 
 
-def _resolve(cfg: Config, site_id: str | None, info_hash: str | None):
+def _resolve(cfg: Config, site_id: str | None, info_hash: str | None,
+             tracker: str | None = None):
+    """A site_id is only unique inside one tracker: an ambiguous lookup returns None."""
     con = sqlite3.connect(cfg.db)
     con.row_factory = sqlite3.Row
     try:
         if info_hash:
-            return con.execute("SELECT * FROM releases WHERE info_hash=?", (info_hash,)).fetchone()
-        if site_id:
-            return con.execute("SELECT * FROM releases WHERE site_id=?", (str(site_id),)).fetchone()
-        return None
+            rows = con.execute("SELECT * FROM releases WHERE info_hash=?", (info_hash,)).fetchall()
+        elif site_id and tracker:
+            rows = con.execute("SELECT * FROM releases WHERE site_id=? AND tracker=?",
+                               (str(site_id), tracker)).fetchall()
+        elif site_id:
+            rows = con.execute("SELECT * FROM releases WHERE site_id=?", (str(site_id),)).fetchall()
+        else:
+            return None
+        return rows[0] if len(rows) == 1 else None
     finally:
         con.close()
 
@@ -178,12 +185,16 @@ def _torrent(cfg: Config, tracker_name: str, site_id: str) -> bytes:
 
 def grab(cfg: Config, site_id: str | None = None, info_hash: str | None = None,
          picks: list[str] | None = None, exact_paths: list[str] | None = None,
-         category: str | None = None, dry_run: bool = False, force: bool = False) -> dict:
+         category: str | None = None, dry_run: bool = False, force: bool = False,
+         tracker: str | None = None) -> dict:
     """Selection: `exact_paths` must be file rows of this release and nothing else is taken;
     `picks` are case-insensitive substrings. Both given = the union. Neither = the whole release."""
-    rel = _resolve(cfg, site_id, info_hash)
+    rel = _resolve(cfg, site_id, info_hash, tracker)
     if not rel:
-        return {"ok": False, "error": "release not in the index"}
+        return {"ok": False, "error": "release not in the index"
+                                      + (" (pass tracker= or info_hash= if several trackers share "
+                                         "that site_id)" if site_id and not tracker and not info_hash
+                                         else "")}
     files = _files(cfg, rel["rel_id"])
     all_paths = [f["path"] for f in files]
     sizes = {f["path"]: f["size"] for f in files}
@@ -273,8 +284,11 @@ def grab(cfg: Config, site_id: str | None = None, info_hash: str | None = None,
     if len(sel) < len(all_ids):
         qb.file_prio(ih, all_ids, 0)
         qb.file_prio(ih, sel, 1)
+    elif not added:
+        # whole-release grab of a torrent that was already partially selected: re-enable all
+        qb.file_prio(ih, all_ids, 1)
     qb.resume(ih)
-    share = qb.share_limit(ih, PRIVATE_RATIO, -1)
+    share = qb.share_limit(ih, PRIVATE_RATIO if rel["private"] else 1.0, -1)
 
     check = {f["index"]: f["priority"] for f in qb.files(ih)}
     ok = all(check.get(i) == 1 for i in sel) and all(check.get(i) == 0 for i in all_ids if i not in sel)

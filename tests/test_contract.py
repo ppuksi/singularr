@@ -768,5 +768,278 @@ class AuditFixCase(unittest.TestCase):
         self.assertEqual(res["inserted"], 1, "a record in an unknown schema must not be ingested")
 
 
+class AuditFixR2Case(unittest.TestCase):
+    """Round 2: unique fetch names, record atomicity, tracker-scoped health, unmatched slice paths,
+    expired intents, strict bencode, whole-grab repair, request validation."""
+
+    def _serve(self, cfg):
+        port = free_port()
+        srv = make_server(cfg, "127.0.0.1", port)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return port
+
+    def test_same_second_fetches_keep_both_editions_and_zero_new_writes_nothing(self):
+        from singularr import fetch as fetchmod
+        cfg, ledger = new_cfg("singularr-r2-fetch-")
+        port = free_port()
+        stub = ThreadingHTTPServer(("127.0.0.1", port), StubTorznab)
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        self.addCleanup(stub.shutdown)
+        tz = {"name": "example", "torznab": f"http://127.0.0.1:{port}/torznab/api",
+              "api_key": "stub", "guid_prefix": "example-", "min_interval": 0, "page_size": 100}
+        cfg.trackers = [cfgmod.Tracker(**tz)]
+
+        real_strftime = fetchmod.time.strftime
+        fetchmod.time.strftime = lambda fmt, *a: "20270101-120000"      # freeze the clock
+        try:
+            r1 = run_fetch(cfg, log=lambda *a: None)
+            for ch in cfg.chunks_dir.glob("*.ndjson"):   # pretend the resume store is gone
+                ch.unlink()
+            r2 = run_fetch(cfg, log=lambda *a: None, refresh_catalogue=False)
+        finally:
+            fetchmod.time.strftime = real_strftime
+        self.assertTrue(r1["edition"] and r2["edition"])
+        self.assertNotEqual(r1["edition"], r2["edition"], "same-second runs must not overwrite")
+        editions = sorted(ledger.glob("delta-*.ndjson"))
+        self.assertEqual(len(editions), 2)
+        # the third run finds nothing new: no chunk, no edition
+        chunks_before = len(list(cfg.chunks_dir.glob("*.ndjson")))
+        r3 = run_fetch(cfg, log=lambda *a: None, refresh_catalogue=False)
+        self.assertIsNone(r3["chunk"])
+        self.assertIsNone(r3["edition"])
+        self.assertEqual(len(list(cfg.chunks_dir.glob("*.ndjson"))), chunks_before)
+
+    def test_malformed_combined_record_is_atomic(self):
+        cfg, ledger = new_cfg("singularr-r2-atomic-")
+        good = ledger_rec("1", "a" * 40, "Keep.Me.2024", [["keep.mkv", 10]])
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(good) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        # a record that both removes the good release and carries a broken one
+        bad = {"schema": "singularr/1", "tracker": "example", "removals": ["a" * 40],
+               "info_hash": "b" * 40, "site_id": "2", "title": "Broken.2024", "files": "not-a-list"}
+        (ledger / "delta-2027-01-02.ndjson").write_text(json.dumps(bad) + "\n")
+        res = run_build(cfg, log=lambda *a: None)
+        self.assertEqual(res["removed"], 0, "the removal must roll back with the broken record")
+        self.assertEqual(res["releases"], 1)
+
+    def test_health_is_scoped_by_tracker(self):
+        cfg, ledger = new_cfg("singularr-r2-health-")
+        cfg.trackers = [cfgmod.Tracker(name="one", torznab="http://127.0.0.1:9/x"),
+                        cfgmod.Tracker(name="two", torznab="http://127.0.0.1:9/x")]
+        ra = dict(ledger_rec("7", "c" * 40, "Alpha.2024", [["a.mkv", 10]]), tracker="one")
+        rb = dict(ledger_rec("7", "d" * 40, "Beta.2024", [["b.mkv", 10]]), tracker="two")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ra) + "\n" + json.dumps(rb) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        (ledger / "catalogue-one.json").write_text(json.dumps(
+            [{"site_id": "7", "attrs": {"seeders": ["42"], "peers": ["3"], "grabs": ["9"], "size": ["10"]}}]))
+        run_build(cfg, log=lambda *a: None)
+        con = sqlite3.connect(cfg.db)
+        rows = dict(con.execute("SELECT info_hash, seeders FROM health").fetchall())
+        con.close()
+        self.assertEqual(rows.get("c" * 40), 42)
+        self.assertNotIn("d" * 40, rows, "tracker two's release must not get tracker one's health")
+
+    def test_unmatched_wanted_path_leaves_the_intent_pending(self):
+        from singularr import slices
+        cfg, ledger = new_cfg("singularr-r2-unmatched-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "1" * 40, "Twin.Show.S01-S02.1080p",
+            [["S01/Twin Show S01E01.mkv", 100], ["S02/Twin Show S02E01.mkv", 100]])) + "\n")
+        run_build(cfg, log=lambda *a: None)
+
+        class PartialQb(FakeQb):
+            """Only the S01 file exists in the client: the S02 path cannot be matched."""
+
+        qb = PartialQb(["Twin.Show.S01-S02.1080p/S01/Twin Show S01E01.mkv"])
+        slices.record_intent(cfg, "1" * 40, 2, "1")          # the season the client cannot match
+        self.assertEqual(slices.watch_once(cfg, qb), 0)
+        con = sqlite3.connect(cfg.db)
+        applied = con.execute("SELECT applied FROM pending_slice WHERE season=2").fetchone()[0]
+        con.close()
+        self.assertEqual(applied, 0, "an unmatched wanted path must not mark the intent applied")
+
+    def test_expired_intent_is_not_consumed_by_the_proxy(self):
+        from singularr import qbproxy
+        cfg, ledger = new_cfg("singularr-r2-expired-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "e" * 40, "Twin.Show.S01-S02.1080p",
+            [["S01/Twin Show S01E01.mkv", 100], ["S02/Twin Show S02E01.mkv", 100]])) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        con = sqlite3.connect(cfg.db)
+        con.execute("INSERT INTO pending_slice (info_hash, season, site_id, created_at, applied) "
+                    "VALUES (?,?,?,?, -1)", ("e" * 40, 1, "1", 0))
+        con.commit()
+        con.close()
+        h = qbproxy.QbProxyHandler.__new__(qbproxy.QbProxyHandler)
+        h.cfg = cfg
+        h.headers = {"Content-Type": "multipart/form-data; boundary=----x"}
+        torrent = make_torrent("Twin.Show.S01-S02.1080p",
+                               [("S01/Twin Show S01E01.mkv", 100), ("S02/Twin Show S02E01.mkv", 100)])
+        body = (b"------x\r\nContent-Disposition: form-data; name=\"torrents\"; "
+                b"filename=\"p.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+                + torrent + b"\r\n------x--\r\n")
+        from singularr import grab as grabmod
+        old_send, old_qb = qbproxy.QbProxyHandler._send, getattr(grabmod, "_qb_from_cfg", None)
+        qbproxy.QbProxyHandler._send = lambda *a, **k: None     # no real socket
+        grabmod._qb_from_cfg = lambda c: FakeQb(["x"])
+        try:
+            swallowed = h._swallow_duplicate(body)
+        finally:
+            qbproxy.QbProxyHandler._send = old_send
+            grabmod._qb_from_cfg = old_qb
+        self.assertFalse(swallowed, "an expired intent must be left to qBittorrent")
+
+    def test_bencode_rejects_short_string_and_trailing_bytes(self):
+        with self.assertRaises(ValueError):
+            bencode.parse_torrent(b"d4:infod5:filesl5:abe")
+        good = make_torrent("X.2024", [("x.mkv", 10)])
+        with self.assertRaises(ValueError):
+            bencode.parse_torrent(good + b"junk")
+
+    def test_api_rejects_bad_paging_and_oversized_post(self):
+        cfg, ledger = new_cfg("singularr-r2-api-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "9" * 40, "Alpha.2024", [["a.mkv", 10]])) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        port = self._serve(cfg)
+        key = local_key(cfg)
+        base = f"http://127.0.0.1:{port}"
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(f"{base}/api/search?limit=abc&apikey={key}", timeout=30)
+        self.assertEqual(cm.exception.code, 400)
+        req = urllib.request.Request(f"{base}/api/grab?apikey={key}", data=b"x" * (2 * 1024 * 1024),
+                                     method="POST", headers={"Content-Type": "application/json"})
+        # the server refuses before reading the body, so the client may see the 413 or a reset
+        try:
+            urllib.request.urlopen(req, timeout=30)
+            self.fail("an oversized POST must not be accepted")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 413)
+        except (urllib.error.URLError, ConnectionError, OSError):
+            pass
+
+    def test_download_link_names_the_tracker(self):
+        cfg, ledger = new_cfg("singularr-r2-link-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "9" * 40, "Alpha.2024", [["a.mkv", 10]])) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        port = self._serve(cfg)
+        key = local_key(cfg)
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/torznab/api?t=search&apikey={key}", timeout=30) as r:
+            body = r.read().decode()
+        self.assertIn("tracker=example", body)
+
+    def test_whole_grab_of_an_existing_partial_torrent_reenables_every_file(self):
+        from singularr import grab as grabmod
+        cfg, ledger = new_cfg("singularr-r2-whole-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "a" * 40, "Whole.2024.1080p", [["w1.mkv", 10], ["w2.mkv", 10]])) + "\n")
+        run_build(cfg, log=lambda *a: None)
+
+        class HalfQb(FakeQb):
+            def __init__(self, names):
+                super().__init__(names)
+                self._files[1]["priority"] = 0          # second file was disabled by an earlier grab
+
+            def torrents_by_hash(self, h):
+                return [{"hash": h}]
+
+            def add(self, *a, **k):
+                raise AssertionError("must not re-add an existing torrent")
+
+            def resume(self, h):
+                return ""
+
+            def share_limit(self, h, ratio, seeding_time=-1):
+                return "ok"
+
+            def remove(self, *a, **k):
+                return ""
+
+        qb = HalfQb(["Whole.2024.1080p/w1.mkv", "Whole.2024.1080p/w2.mkv"])
+        old_t, old_q = grabmod._torrent, grabmod._qb_from_cfg
+        grabmod._torrent = lambda cfg_, tracker, site: b"d4:infod4:name5:Whol"
+        grabmod._qb_from_cfg = lambda c: qb
+        try:
+            res = grabmod.grab(cfg, site_id="1")
+        finally:
+            grabmod._torrent, grabmod._qb_from_cfg = old_t, old_q
+        self.assertTrue(res["ok"], res)
+        self.assertEqual([f["priority"] for f in qb.files("a" * 40)], [1, 1])
+
+    def test_qbproxy_does_not_answer_ok_when_the_slice_fails(self):
+        from singularr import qbproxy, slices
+        cfg, ledger = new_cfg("singularr-r2-honest-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "c" * 40, "Twin.Show.S01-S02.1080p",
+            [["S01/Twin Show S01E01.mkv", 100], ["S02/Twin Show S02E01.mkv", 100]])) + "\n")
+        run_build(cfg, log=lambda *a: None)
+
+        class DeafQb(FakeQb):
+            def file_prio(self, h, ids, prio):
+                pass                      # read-back will mismatch
+
+        qb = DeafQb(["Twin.Show.S01-S02.1080p/S01/Twin Show S01E01.mkv",
+                     "Twin.Show.S01-S02.1080p/S02/Twin Show S02E01.mkv"])
+        slices.record_intent(cfg, "c" * 40, 1, "1")
+        h = qbproxy.QbProxyHandler.__new__(qbproxy.QbProxyHandler)
+        h.cfg = cfg
+        torrent = make_torrent("Twin.Show.S01-S02.1080p",
+                               [("S01/Twin Show S01E01.mkv", 100), ("S02/Twin Show S02E01.mkv", 100)])
+        boundary = "----singularr-honest"
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"torrents\"; "
+                f"filename=\"p.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+                ).encode() + torrent + f"\r\n--{boundary}--\r\n".encode()
+        h.headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        from singularr import grab as grabmod
+        old_qb = getattr(grabmod, "_qb_from_cfg", None)
+        grabmod._qb_from_cfg = lambda c: qb
+        try:
+            swallowed = h._swallow_duplicate(body)
+        finally:
+            grabmod._qb_from_cfg = old_qb
+        self.assertFalse(swallowed, "a failed slice must not be answered Ok. to the arr")
+
+    def test_sample_word_boundary(self):
+        from singularr import records
+        self.assertEqual(records.classify("Show/Samples.mkv")[1], "video")
+        self.assertEqual(records.classify("Show/Show.Samples.mkv")[1], "video")
+        self.assertEqual(records.classify("Show/show.sample.mkv")[1], "sample")
+        self.assertEqual(records.classify("Show/Sample/clip.mkv")[1], "sample")
+
+    def test_grab_site_id_needs_the_tracker_when_two_share_it(self):
+        from singularr import grab as grabmod
+        cfg, ledger = new_cfg("singularr-r2-scope-")
+        cfg.trackers = [cfgmod.Tracker(name="one", torznab="http://127.0.0.1:9/x"),
+                        cfgmod.Tracker(name="two", torznab="http://127.0.0.1:9/x")]
+        ra = dict(ledger_rec("7", "c" * 40, "Alpha.2024", [["a.mkv", 10]]), tracker="one")
+        rb = dict(ledger_rec("7", "d" * 40, "Beta.2024", [["b.mkv", 10]]), tracker="two")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ra) + "\n" + json.dumps(rb) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        res = grabmod.grab(cfg, site_id="7", dry_run=True)
+        self.assertFalse(res["ok"])
+        self.assertIn("several trackers", res["error"])
+        ok = grabmod.grab(cfg, site_id="7", tracker="two", dry_run=True)
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["info_hash"], "d" * 40)
+
+    def test_qbproxy_token_prefix_is_enforced(self):
+        from singularr import qbproxy
+        cfg, _ledger = new_cfg("singularr-r2-token-")
+        cfg.qbittorrent = {"url": "http://127.0.0.1:9", "proxy_token": "sekrit"}
+        h = qbproxy.QbProxyHandler.__new__(qbproxy.QbProxyHandler)
+        h.cfg = cfg
+        h.path = "/api/v2/app/version"
+        self.assertFalse(h._authorise(), "a path without the token must be refused")
+        h.path = "/t/sekrit/api/v2/app/version"
+        self.assertTrue(h._authorise())
+        self.assertEqual(h.path, "/api/v2/app/version")
+        cfg.qbittorrent = {"url": "http://127.0.0.1:9"}
+        h.path = "/api/v2/app/version"
+        self.assertTrue(h._authorise(), "no token configured = open, as before")
+
+
 if __name__ == "__main__":
     unittest.main()

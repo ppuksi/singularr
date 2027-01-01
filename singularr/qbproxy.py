@@ -72,7 +72,21 @@ class QbProxyHandler(BaseHTTPRequestHandler):
         pass
 
     # -- plumbing
+    def _authorise(self) -> bool:
+        """Optional path-prefix token: when qbittorrent.proxy_token is set the client is
+        configured with urlBase "/t/<token>" and every other path is refused."""
+        token = (self.cfg.qbittorrent or {}).get("proxy_token") or ""
+        if not token:
+            return True
+        prefix = f"/t/{token}"
+        if not self.path.startswith(prefix):
+            return False
+        self.path = self.path[len(prefix):] or "/"
+        return True
+
     def _relay(self, method: str):
+        if not self._authorise():
+            return self._send(403, b"forbidden", "text/plain")
         upstream = self.cfg.qbittorrent.get("url", "").rstrip("/")
         if not upstream:
             return self._send(502, b"no qbittorrent.url configured", "text/plain")
@@ -126,23 +140,34 @@ class QbProxyHandler(BaseHTTPRequestHandler):
             return False                       # a real first add: let the client do it
         con = connect(self.cfg.db)
         try:
-            rows = con.execute("SELECT season FROM pending_slice WHERE info_hash=?", (ih,)).fetchall()
-            rel = con.execute("SELECT rel_id, info_name FROM releases WHERE info_hash=?",
-                              (ih,)).fetchone()
+            rows = con.execute("SELECT season FROM pending_slice WHERE info_hash=? AND applied>=0",
+                               (ih,)).fetchall()
+            rel = con.execute("SELECT rel_id, info_name, selective_allowed FROM releases "
+                              "WHERE info_hash=?", (ih,)).fetchone()
         finally:
             con.close()
         if not rows or not rel:
-            return False                       # duplicate add with no slice intent: leave it
-        seasons = sorted({r["season"] for r in rows})
+            return False                       # no live slice intent: leave the duplicate to qB
+        if not rel["selective_allowed"]:
+            print(f"   qbproxy: duplicate add {ih[:12]} left to qBittorrent "
+                  f"(release is not selective_allowed)", flush=True)
+            return False
+        held = {s["season"] for s in slices.seasons_of(self.cfg, rel["rel_id"])}
+        seasons = sorted({r["season"] for r in rows} & held)
+        if not seasons:
+            return False
         status = slices.apply_slice(self.cfg, qb, ih, seasons, rel["rel_id"], rel["info_name"])
-        print(f"   qbproxy: duplicate add {ih[:12]} swallowed, {status}", flush=True)
-        if status.startswith("ok"):                # only a clean readback counts as applied
-            con = connect(self.cfg.db)
-            try:
-                con.execute("UPDATE pending_slice SET applied=1 WHERE info_hash=?", (ih,))
-                con.commit()
-            finally:
-                con.close()
+        print(f"   qbproxy: duplicate add {ih[:12]}: {status}", flush=True)
+        if not status.startswith("ok"):
+            # do NOT lie to the arr: let qBittorrent answer the duplicate (409) so the arr records
+            # the failure and the slice intent stays pending for the watcher to retry
+            return False
+        con = connect(self.cfg.db)
+        try:
+            con.execute("UPDATE pending_slice SET applied=1 WHERE info_hash=? AND applied=0", (ih,))
+            con.commit()
+        finally:
+            con.close()
         self._send(200, b"Ok.", "text/plain")
         return True
 

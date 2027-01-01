@@ -39,7 +39,9 @@ def classify(path: str) -> tuple[str, str]:
     else:
         kind = "other"
     base = lower.rsplit("/", 1)[-1]
-    if "sample" in base or "/sample/" in lower:
+    # a whole word only: "Samples.mkv" / "high-sample-rate.mkv" are not samples
+    stem_tokens = [tok for tok in base.rsplit(".", 1)[0].replace("_", ".").replace("-", ".").split(".")]
+    if "sample" in stem_tokens or "/sample/" in lower:
         kind = "sample"
     return ext, kind
 

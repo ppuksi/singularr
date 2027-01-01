@@ -37,6 +37,8 @@ def bdecode(data: bytes, i: int = 0, _depth: int = 0):
     n = int(data[i:j])
     if n < 0 or n > MAX_STRING:
         raise ValueError("bencode string length out of range")
+    if j + 1 + n > len(data):
+        raise ValueError("bencode string runs past the end of the data")
     return data[j + 1:j + 1 + n], j + 1 + n
 
 
@@ -64,7 +66,9 @@ def parse_torrent(blob: bytes) -> dict:
     """Torrent bytes -> the parts Singularr keeps. Raises ValueError on a non-torrent."""
     if not blob.startswith(b"d"):
         raise ValueError("not a torrent")
-    top, _ = bdecode(blob)
+    top, end = bdecode(blob)
+    if end != len(blob):
+        raise ValueError(f"trailing bytes after the bencode value ({len(blob) - end})")
     info = top.get(b"info")
     if not isinstance(info, dict):
         raise ValueError("no info dict")

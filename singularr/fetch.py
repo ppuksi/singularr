@@ -167,12 +167,24 @@ def torrent_pass(tz: Torznab, site_id: str) -> tuple[dict | None, str]:
     return parsed, "ok"
 
 
+class _nullcontext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
 def run_fetch(cfg: Config, tracker_name: str | None = None, log=print,
               max_new: int | None = None, refresh_catalogue: bool = True) -> dict:
     tracker = cfg.tracker(tracker_name)
     tz = Torznab(tracker)
     cfg.chunks_dir.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d-%H%M%S")
+    n = 2
+    while (cfg.chunks_dir / f"{tracker.name}-{ts}.ndjson").exists():   # two runs in one second
+        ts = f"{time.strftime('%Y%m%d-%H%M%S')}-{n}"
+        n += 1
 
     # 1. catalogue (ids + health). Reused when it is fresh: it costs quota.
     cat_path = cfg.catalogue_path(tracker.name)
@@ -206,7 +218,9 @@ def run_fetch(cfg: Config, tracker_name: str | None = None, log=print,
     out = cfg.chunks_dir / f"{tracker.name}-{ts}.ndjson"
     ok = dead_new = bad = 0
     seen_hashes: dict[str, str] = {}
-    with out.open("w") as fh:
+    if not todo:
+        out = None                        # nothing new: never create (or truncate) a chunk
+    with (out.open("w") if out is not None else _nullcontext()) as fh:
         for i, site_id in enumerate(todo, 1):
             parsed, status = torrent_pass(tz, site_id)
             if status == "ok" and parsed:
@@ -232,10 +246,14 @@ def run_fetch(cfg: Config, tracker_name: str | None = None, log=print,
     # `build` ingests. Keeping them separate matters: a chunk still holding a record must not
     # resurrect it after a delta removed it.
     edition = None
-    if out.exists() and out.stat().st_size > 0:
-        edition = cfg.ledger_dir / f"delta-{ts}.ndjson"
+    if out is not None and out.exists() and out.stat().st_size > 0:
+        edition = cfg.ledger_dir / f"delta-{tracker.name}-{ts}.ndjson"
+        n = 2
+        while edition.exists():          # two trackers (or two runs) must not share an edition name
+            edition = cfg.ledger_dir / f"delta-{tracker.name}-{ts}-{n}.ndjson"
+            n += 1
         edition.write_bytes(out.read_bytes())
         log(f"   ledger edition: {edition.name}")
-    return {"ok": ok, "dead": dead_new, "errors": bad, "chunk": str(out),
+    return {"ok": ok, "dead": dead_new, "errors": bad, "chunk": str(out) if out else None,
             "edition": str(edition) if edition else None,
             "catalogue": len(cat), "known": len(known)}

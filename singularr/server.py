@@ -42,7 +42,12 @@ _lock = threading.Lock()
 def key_ok(cfg: Config, given: str | None) -> bool:
     """Constant-time key check; an empty stored key never authorises anything."""
     want = local_key(cfg)
-    return bool(want) and hmac.compare_digest(want, given or "")
+    if not want:
+        return False
+    try:                       # compare bytes: compare_digest raises TypeError on non-ASCII str
+        return hmac.compare_digest(want.encode("utf-8"), (given or "").encode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def public_base(cfg: Config) -> str:
@@ -65,6 +70,11 @@ def local_key(cfg: Config) -> str:
         path = cfg.db.parent / "local_apikey.txt"
         if path.exists():
             _local_key = path.read_text().strip()
+            try:
+                if path.stat().st_mode & 0o077:
+                    path.chmod(0o600)          # an existing key file may be world-readable
+            except OSError:
+                pass
         if not _local_key:                       # missing or empty file: mint a real key
             path.parent.mkdir(parents=True, exist_ok=True)
             _local_key = secrets.token_hex(24)
@@ -146,7 +156,8 @@ def search_releases(db_path, q: str = "", cat: str | None = None, season: int | 
 
 def item_xml(row, base_url: str, key: str, slice_season: int | None = None,
              slice_title: str | None = None, slice_size: int | None = None) -> str:
-    dl = f"{base_url}/torznab/api?t=get&id={xml_escape(row['site_id'])}&apikey={key}"
+    dl = (f"{base_url}/torznab/api?t=get&id={xml_escape(row['site_id'])}"
+          f"&tracker={xml_escape(row['tracker'] or '')}&apikey={key}")
     if slice_season is not None:
         dl += f"&season={slice_season}&slice=1"
     title = slice_title or row["title"]
@@ -178,14 +189,15 @@ def item_xml(row, base_url: str, key: str, slice_season: int | None = None,
             </item>"""
 
 
-def rss(items: list[str], offset: int, total: int, port: int) -> str:
+def rss(items: list[str], offset: int, total: int, port: int, base: str | None = None) -> str:
+    base = base or f"http://127.0.0.1:{port}"
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"
      xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
   <channel>
     <title>Singularr</title>
     <description>Local file-level index</description>
-    <link>http://127.0.0.1:{port}</link>
+    <link>{base}</link>
     <newznab:response offset="{offset}" total="{total}" />
 {chr(10).join(items)}
   </channel>
@@ -193,11 +205,12 @@ def rss(items: list[str], offset: int, total: int, port: int) -> str:
 """
 
 
-def caps_xml(port: int) -> str:
+def caps_xml(port: int, base: str | None = None) -> str:
+    base = base or f"http://127.0.0.1:{port}"
     cats = "\n".join(f'                    <category id="{i}" name="{n}" />' for i, n in CATS)
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <caps>
-    <server version="1.0" title="Singularr" url="http://127.0.0.1:{port}" />
+    <server version="1.0" title="Singularr" url="{base}" />
     <limits max="100" default="50" />
     <registration available="no" open="no" />
     <searching>
@@ -254,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(401, b'<error code="100" description="Invalid API key" />', "application/xml")
             t = g("t", "search")
             if t == "caps":
-                return self._send(200, caps_xml(self.cfg.port).encode(), "application/xml")
+                return self._send(200, caps_xml(self.cfg.port, public_base(self.cfg)).encode(), "application/xml")
             if t == "get":
                 return self.proxy_get(g("id"), g("tracker"), g("season"))
             if t in ("search", "tvsearch", "movie"):
@@ -272,12 +285,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "unknown endpoint"}, 404)
         try:
             n = int(self.headers.get("Content-Length") or 0)
+            if n > 1024 * 1024:
+                return self._json({"ok": False, "error": "body too large"}, 413)
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception as e:  # noqa: BLE001
             return self._json({"ok": False, "error": f"bad json: {e}"}, 400)
         try:
             res = grab(self.cfg,
                        site_id=body.get("site_id"), info_hash=body.get("info_hash"),
+                       tracker=body.get("tracker"),
                        picks=list(body.get("pick") or []),
                        exact_paths=list(body.get("paths") or []),
                        category=body.get("category") or DEFAULT_CATEGORY,
@@ -319,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
                             slice_size=hit["bytes"]))
                     continue  # a multi-season pack without that season is not an answer here
             items.append(item_xml(r, base, key))
-        self._send(200, rss(items, offset, total, self.cfg.port).encode(), "application/xml")
+        self._send(200, rss(items, offset, total, self.cfg.port, public_base(self.cfg)).encode(), "application/xml")
 
     def proxy_get(self, site_id: str | None, tracker_name: str | None, season: str | None = None):
         if not site_id or not site_id.isdigit():
@@ -342,8 +358,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, str(e).encode(), "text/plain")
         url = f"{tracker.torznab}?t=get&id={site_id}&apikey={tracker.api_key}"
         req = urllib.request.Request(url, headers={"User-Agent": UA})
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):   # a redirect is an error, not a new target
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
         try:
-            with urllib.request.urlopen(req, timeout=90) as r:
+            with opener.open(req, timeout=90) as r:
                 body = r.read()
                 if season and season.isdigit() and row is not None:
                     # a slice intent needs the tracker's selective_allowed bit AND a season the
@@ -364,14 +386,19 @@ class Handler(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as e:
             return self._send(e.code, e.read(), "application/xml")
         except Exception as e:  # noqa: BLE001
-            return self._send(502, str(e).encode(), "text/plain")
+            print(f"   tracker fetch failed: {type(e).__name__}", flush=True)
+            return self._send(502, b"tracker fetch failed", "text/plain")
 
     def api_search(self, q):
         g = lambda k, d=None: (q.get(k) or [d])[0]
         toks = tokens(g("q", ""))
-        limit = max(1, min(200, int(g("limit", "50"))))
+        try:
+            limit = max(1, min(200, int(g("limit", "50"))))
+            offset = max(0, int(g("offset", "0")))
+        except ValueError:
+            return self._json({"ok": False, "error": "limit/offset must be integers"}, 400)
         rows, total = search_releases(self.cfg.db, q=g("q", ""), cat=g("cat"),
-                                      limit=limit, offset=int(g("offset", "0")))
+                                      limit=limit, offset=offset)
         con = db_conn(self.cfg.db)
         out = []
         try:
