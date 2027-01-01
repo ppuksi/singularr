@@ -381,6 +381,10 @@ def run_build(cfg: Config, rebuild: bool = False, log=print) -> dict:
     catalogues = sorted(cfg.ledger_dir.glob("catalogue-*.json"))
     n_health = refresh_health(con, catalogues)
     con.execute("INSERT OR REPLACE INTO meta (k,v) VALUES ('last_build', ?)", (str(int(time.time())),))
+    cur = con.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
+    if cur and cur["v"] != records.SCHEMA:
+        log(f"  WARNING: this db was built with {cur['v']}, the code expects {records.SCHEMA}")
+    con.execute("INSERT OR REPLACE INTO meta (k,v) VALUES ('schema_version', ?)", (records.SCHEMA,))
     con.commit()
     tot = con.execute("SELECT COUNT(*) FROM releases").fetchone()[0]
     fcount = con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
