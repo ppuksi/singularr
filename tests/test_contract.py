@@ -747,6 +747,26 @@ class AuditFixCase(unittest.TestCase):
             body = r.read().decode()
         self.assertNotIn("-s01", body, "a pack the tracker did not mark selective must not be sliced")
 
+    def test_index_named_snapshot_sorts_before_a_same_day_delta(self):
+        cfg, ledger = new_cfg("singularr-audit-indexname-")
+        (ledger / "index-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "b" * 40, "Index.Snapshot.2024", [["i.mkv", 100]])) + "\n")
+        (ledger / "delta-2027-01-01.ndjson").write_text(json.dumps(
+            {"schema": "singularr/1", "tracker": "example", "removals": ["b" * 40]}) + "\n")
+        res = run_build(cfg, log=lambda *a: None)
+        self.assertEqual(res["inserted"], 1)
+        self.assertEqual(res["removed"], 1, "the index-* snapshot must apply before the same-day delta")
+        self.assertEqual(res["releases"], 0)
+
+    def test_unknown_schema_record_is_skipped_not_ingested(self):
+        cfg, ledger = new_cfg("singularr-audit-schema-")
+        good = ledger_rec("1", "3" * 40, "Good.Schema.2024", [["g.mkv", 10]])
+        future = dict(ledger_rec("2", "4" * 40, "Future.Schema.2025", [["f.mkv", 10]]), schema="singularr/2")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(
+            json.dumps(good) + "\n" + json.dumps(future) + "\n")
+        res = run_build(cfg, log=lambda *a: None)
+        self.assertEqual(res["inserted"], 1, "a record in an unknown schema must not be ingested")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -157,7 +157,9 @@ def ledger_files(cfg: Config) -> list[pathlib.Path]:
         m = EDITION_DATE.search(p.name)
         date = (m.group(1), m.group(2), m.group(3)) if m else ("0000", "00", "00")
         low = p.name.lower()
-        rank = 0 if "snapshot" in low else 1 if "delta" in low else 2
+        # PROTOCOL names the snapshot `index-YYYY-MM-DD.ndjson.xz`; accept both spellings so a
+        # same-day snapshot always lands before its delta
+        rank = 0 if ("snapshot" in low or low.startswith("index-")) else 1 if "delta" in low else 2
         return (date, rank, p.name)
 
     return sorted(found, key=order)
@@ -262,7 +264,10 @@ def ingest(con: sqlite3.Connection, files: list[pathlib.Path], rebuild: bool = F
 
 
 def _ingest_record(con: sqlite3.Connection, rec: dict, known: dict, stats: dict,
-           conflicts: list[tuple]) -> None:
+                   conflicts: list[tuple]) -> None:
+    schema = rec.get("schema")
+    if schema and schema != records.SCHEMA:
+        raise ValueError(f"unsupported record schema {schema!r} (this build understands {records.SCHEMA})")
     removals = rec.get("removals")
     if removals:
         for ih in removals:

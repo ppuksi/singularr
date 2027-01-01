@@ -135,14 +135,15 @@ its files, episodes, health row and search entry.
 python3 -m unittest discover -s tests -v
 ```
 
-29 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
+31 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
 search, episode matching, padding excluded from size, the file API, the grab dry run, stats;
 plus xz snapshot + delta removals, path indexing past 400 files per release, exact-path selection,
 `selective_allowed` enforcement, the multi-season slice, a two-season multi-grab, the
 qBittorrent proxy, and the audit regressions: `/api/*` key enforcement, no `Host` reflection, a
 conflict decided on the path list, a delta update with an unchanged title, chunk exclusion,
 slice read-back honesty, intent idempotency, a malformed ledger line, bencode depth limits and a
-non-selective pack that is not sliced.
+non-selective pack that is not sliced, an `index-*` snapshot ordered before a same-day delta,
+and a record in an unknown schema refused.
 
 ## Limits
 
