@@ -15,6 +15,7 @@ user's own passkey, so announce, ratio and hit-and-run accounting stay untouched
 """
 from __future__ import annotations
 
+import hmac
 import html
 import json
 import re
@@ -38,6 +39,21 @@ _local_key: str | None = None
 _lock = threading.Lock()
 
 
+def key_ok(cfg: Config, given: str | None) -> bool:
+    """Constant-time key check; an empty stored key never authorises anything."""
+    want = local_key(cfg)
+    return bool(want) and hmac.compare_digest(want, given or "")
+
+
+def public_base(cfg: Config) -> str:
+    """The address a client should call back. Config, never the request's Host header."""
+    url = (getattr(cfg, "public_url", "") or "").strip().rstrip("/")
+    if url:
+        return url
+    host = cfg.host if cfg.host not in ("", "0.0.0.0", "::") else "127.0.0.1"
+    return f"http://{host}:{cfg.port}"
+
+
 def local_key(cfg: Config) -> str:
     """Stable key for the local Torznab endpoint, so Prowlarr has something to send."""
     global _local_key
@@ -49,7 +65,7 @@ def local_key(cfg: Config) -> str:
         path = cfg.db.parent / "local_apikey.txt"
         if path.exists():
             _local_key = path.read_text().strip()
-        else:
+        if not _local_key:                       # missing or empty file: mint a real key
             path.parent.mkdir(parents=True, exist_ok=True)
             _local_key = secrets.token_hex(24)
             path.write_text(_local_key)
@@ -204,7 +220,8 @@ class Handler(BaseHTTPRequestHandler):
     cfg: Config = None            # set by make_server()
 
     def log_message(self, fmt, *args):
-        print(f"  {self.address_string()} {fmt % args}", flush=True)
+        line = re.sub(r"(apikey=)[^&\s\"']+", r"\1<redacted>", fmt % args)
+        print(f"  {self.address_string()} {line}", flush=True)
 
     # -- helpers
     def _send(self, code: int, body: bytes, ctype: str):
@@ -223,6 +240,9 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(url.query)
         g = lambda k, d=None: (q.get(k) or [d])[0]
 
+        if url.path in ("/api/stats", "/api/search", "/api/files"):
+            if not key_ok(self.cfg, g("apikey", "") or self.headers.get("X-Api-Key", "")):
+                return self._json({"ok": False, "error": "invalid apikey"}, 401)
         if url.path == "/api/stats":
             return self.api_stats()
         if url.path == "/api/search":
@@ -230,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/files":
             return self.api_files(g("hash"))
         if url.path == "/torznab/api":
-            if g("apikey", "") != local_key(self.cfg):
+            if not key_ok(self.cfg, g("apikey", "")):
                 return self._send(401, b'<error code="100" description="Invalid API key" />', "application/xml")
             t = g("t", "search")
             if t == "caps":
@@ -246,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(url.query)
         key = (q.get("apikey") or [""])[0] or self.headers.get("X-Api-Key", "")
-        if key != local_key(self.cfg):
+        if not key_ok(self.cfg, key):
             return self._json({"ok": False, "error": "invalid apikey"}, 401)
         if url.path != "/api/grab":
             return self._json({"ok": False, "error": "unknown endpoint"}, 404)
@@ -282,13 +302,13 @@ class Handler(BaseHTTPRequestHandler):
             episode=int(g("ep")) if (g("ep") or "").isdigit() else None,
             year=int(g("year")) if (g("year") or "").isdigit() else None,
             imdbid=g("imdbid"), tmdbid=g("tmdbid"), limit=limit, offset=offset)
-        base = f"http://{self.headers.get('Host', f'127.0.0.1:{self.cfg.port}')}"
+        base = public_base(self.cfg)
         key = local_key(self.cfg)
         items = []
         for r in rows:
             # a multi-season pack holding the season this query asks for is rewritten into a
             # single-season release so the arr can accept it (see slices.py)
-            if t == "tvsearch" and season_i is not None:
+            if t == "tvsearch" and season_i is not None and r["selective_allowed"]:
                 seasons = slices.seasons_of(self.cfg, r["rel_id"])
                 if len(seasons) > 1:
                     hit = next((x for x in seasons if x["season"] == season_i), None)
@@ -306,9 +326,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, b'<error code="200" description="missing id" />', "application/xml")
         con = db_conn(self.cfg.db)
         try:
-            row = con.execute("SELECT tracker FROM releases WHERE site_id=? LIMIT 1", (site_id,)).fetchone()
+            if tracker_name:
+                rows = con.execute("SELECT tracker, info_hash, selective_allowed FROM releases "
+                                   "WHERE site_id=? AND tracker=?", (site_id, tracker_name)).fetchall()
+            else:
+                rows = con.execute("SELECT tracker, info_hash, selective_allowed FROM releases "
+                                   "WHERE site_id=?", (site_id,)).fetchall()
         finally:
             con.close()
+        row = rows[0] if len(rows) == 1 else None
         name = tracker_name or (row["tracker"] if row else None)
         try:
             tracker = self.cfg.tracker(name)
@@ -319,14 +345,21 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with urllib.request.urlopen(req, timeout=90) as r:
                 body = r.read()
-                if season and season.isdigit():
+                if season and season.isdigit() and row is not None:
+                    # a slice intent needs the tracker's selective_allowed bit AND a season the
+                    # pack actually holds: a slice is a partial grab like any other
                     con = db_conn(self.cfg.db)
-                    row = con.execute("SELECT info_hash FROM releases WHERE site_id=? LIMIT 1",
-                                      (site_id,)).fetchone()
+                    rel = con.execute("SELECT rel_id, selective_allowed FROM releases WHERE info_hash=? "
+                                      "LIMIT 1", (row["info_hash"],)).fetchone()
                     con.close()
-                    if row:
+                    held = sorted({s["season"] for s in slices.seasons_of(self.cfg, rel["rel_id"])}) if rel else []
+                    if rel and rel["selective_allowed"] and int(season) in held:
                         slices.record_intent(self.cfg, row["info_hash"], int(season), site_id)
                         print(f"   slice intent: site={site_id} season={season}", flush=True)
+                    else:
+                        print(f"   slice intent refused: site={site_id} season={season} "
+                              f"(selective_allowed={bool(rel and rel['selective_allowed'])}, held={held})",
+                              flush=True)
                 return self._send(r.status, body, "application/x-bittorrent")
         except urllib.error.HTTPError as e:
             return self._send(e.code, e.read(), "application/xml")

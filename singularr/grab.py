@@ -262,6 +262,8 @@ def grab(cfg: Config, site_id: str | None = None, info_hash: str | None = None,
         else:
             sel_ids.append(f["index"])
     if unmatched:
+        if added:                           # do not leave a stopped torrent we just added behind
+            qb.remove(ih, delete_files=True)
         return {"ok": False, "error": f"{len(unmatched)} picked path(s) not in the client's file list",
                 "unmatched": unmatched[:20], **summary}
 
@@ -276,5 +278,7 @@ def grab(cfg: Config, site_id: str | None = None, info_hash: str | None = None,
 
     check = {f["index"]: f["priority"] for f in qb.files(ih)}
     ok = all(check.get(i) == 1 for i in sel) and all(check.get(i) == 0 for i in all_ids if i not in sel)
+    if not ok and added:
+        qb.remove(ih, delete_files=True)
     return {"ok": ok, "hash": ih, "added": added, "selected": len(sel), "of": len(all_ids),
             "priority_readback": "clean" if ok else "mismatch", "share_limit": share, **summary}

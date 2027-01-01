@@ -19,8 +19,15 @@ every `.torrent` still comes from the tracker with your own passkey.
   applied in edition order, with `removals` deleting a release everywhere it is stored.
 - Season slices: `tvsearch&season=` on a multi-season pack answers with a single-season release,
   and the grab path downloads only that season's files. A second season taken from the same pack
-  grows the selection: earlier seasons stay kept, the new one joins them.
-- `selective_allowed` is enforced: a part-grab of a release the tracker did not mark is refused.
+  grows the selection: earlier seasons stay kept, the new one joins them. A pack the tracker did
+  not mark `selective_allowed` is **not** sliced: it is offered whole, never as a part-grab.
+- `selective_allowed` is enforced everywhere a part is taken: `POST /api/grab`, the CLI and the
+  season-slice path (a slice intent is only recorded for a selective pack, and only for a season
+  the pack actually holds). `force` overrides on the grab path.
+- Identity of a record is its **path list**: a record whose info hash matches an indexed release
+  but whose files differ is a conflict — reported, not applied. A record whose paths match but whose
+  other fields changed (categories, ids, page URL, `selective_allowed`) updates the release.
+- A malformed ledger line is skipped and counted, not fatal; the build commits per ledger file.
 - File API: `/api/search` returns the matching file rows, `/api/files?hash=` lists one release.
 - Grab: take only the files you pick out of a pack (`add stopped` → `filePrio` 0/1 → resume → verify).
 - qBittorrent proxy (`server.qb_proxy_port`, optional): lets an arr add the same pack again for a
@@ -36,6 +43,8 @@ every `.torrent` still comes from the tracker with your own passkey.
 1. `git clone https://github.com/ppuksi/singularr && cd singularr`
 2. `cp config.example.json config.json` and fill in `trackers[]`: name, Torznab URL, API key.
 3. `python3 -m singularr fetch` — pages the catalogue, then one `t=get` per release. Paced, resumable.
+   It writes a ledger edition (`delta-<timestamp>.ndjson`) next to its resume chunks; `build` reads
+   the editions, never `ledger/chunks/`.
 4. `python3 -m singularr build` — ledger (snapshot + deltas, plain or xz/gz) → SQLite with FTS5.
 5. `python3 -m singularr serve` and `python3 -m singularr key` — add that key and
    `http://127.0.0.1:8895/torznab` to Prowlarr as a Torznab indexer.
@@ -62,6 +71,7 @@ Everything else:
 | `trackers[].min_interval` | `0.52` | seconds between requests; the sweep stays inside the tracker's rate limit |
 | `trackers[].quota_reserve` | `3` | stop this many requests short of the limit and wait for the reset |
 | `server.host` | `127.0.0.1` | bind address; set the LAN or tailnet address only if Prowlarr runs on another host |
+| `server.public_url` | — | the URL clients call back. Defaults to `http://<host>:<port>`; the request's `Host` header is never trusted, because the Torznab links carry the local key |
 | `qbittorrent.url` | — | only needed for `grab` |
 | `qbittorrent.category` | `singularr` | client category for grabbed torrents |
 | `qbittorrent.username_env` / `password_env` | `QBIT_USERNAME` / `QBIT_PASSWORD` | names of the env vars holding the client credentials |
@@ -125,10 +135,14 @@ its files, episodes, health row and search entry.
 python3 -m unittest discover -s tests -v
 ```
 
-20 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
+29 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
 search, episode matching, padding excluded from size, the file API, the grab dry run, stats;
 plus xz snapshot + delta removals, path indexing past 400 files per release, exact-path selection,
-`selective_allowed` enforcement, the multi-season slice and a two-season multi-grab.
+`selective_allowed` enforcement, the multi-season slice, a two-season multi-grab, the
+qBittorrent proxy, and the audit regressions: `/api/*` key enforcement, no `Host` reflection, a
+conflict decided on the path list, a delta update with an unchanged title, chunk exclusion,
+slice read-back honesty, intent idempotency, a malformed ledger line, bencode depth limits and a
+non-selective pack that is not sliced.
 
 ## Limits
 

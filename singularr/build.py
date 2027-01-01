@@ -126,12 +126,18 @@ def _open_ledger(path: pathlib.Path):
     return path.open("r", encoding="utf-8")
 
 
-def iter_ledger(path: pathlib.Path):
+def iter_ledger(path: pathlib.Path, errors: list | None = None):
     with _open_ledger(path) as fh:
-        for line in fh:
+        for n, line in enumerate(fh, 1):
             line = line.strip()
-            if line:
+            if not line:
+                continue
+            try:
                 yield json.loads(line)
+            except json.JSONDecodeError as e:
+                if errors is None:
+                    raise
+                errors.append(f"{path.name}:{n}: bad json: {e}")
 
 
 def ledger_files(cfg: Config) -> list[pathlib.Path]:
@@ -142,8 +148,10 @@ def ledger_files(cfg: Config) -> list[pathlib.Path]:
     """
     if not cfg.ledger_dir.exists():
         return []
+    # the fetch chunks live under ledger/chunks and are working files, not editions
+    chunks = cfg.chunks_dir
     found = [p for p in cfg.ledger_dir.rglob("*")
-             if p.is_file() and p.name.endswith(LEDGER_SUFFIXES)]
+             if p.is_file() and p.name.endswith(LEDGER_SUFFIXES) and chunks not in p.parents]
 
     def order(p: pathlib.Path):
         m = EDITION_DATE.search(p.name)
@@ -235,55 +243,82 @@ def ingest(con: sqlite3.Connection, files: list[pathlib.Path], rebuild: bool = F
     known = {r["info_hash"]: r["rel_id"]
              for r in con.execute("SELECT info_hash, rel_id FROM releases")}
     stats = {"records": 0, "inserted": 0, "updated": 0, "unchanged": 0,
-             "conflicts": 0, "removed": 0, "files": 0, "episodes": 0}
+             "conflicts": 0, "removed": 0, "files": 0, "episodes": 0, "skipped": 0}
     conflicts: list[tuple] = []
+    errors: list[str] = []
 
     for path in files:
-        for rec in iter_ledger(path):
-            removals = rec.get("removals")
-            if removals:
-                for ih in removals:
-                    if _delete_release(con, ih):
-                        known.pop(ih, None)
-                        stats["removed"] += 1
-                continue
+        for rec in iter_ledger(path, errors):
+            try:
+                _ingest_record(con, rec, known, stats, conflicts)
+            except Exception as e:  # noqa: BLE001 — one bad record must not lose the file
+                errors.append(f"{path.name}: {type(e).__name__}: {e}")
+        # commit per ledger file: a crash later does not roll back what this file already added
+        con.commit()
 
-            stats["records"] += 1
-            ih = rec["info_hash"]
-            if ih in known:
-                rel_id = known[ih]
-                stored = con.execute("SELECT file_count, size, title FROM releases WHERE rel_id=?",
-                                     (rel_id,)).fetchone()
-                payload = records.payload(rec["files"])
-                if (stored["file_count"] != len(payload)
-                        or stored["size"] != sum(s for _, s in payload)):
-                    stats["conflicts"] += 1
-                    conflicts.append((ih, rec.get("site_id"), stored["file_count"], len(payload)))
-                    continue
-                if stored["title"] == rec.get("title"):
-                    stats["unchanged"] += 1
-                    continue
-                _update_release(con, rel_id, rec)
-                stats["updated"] += 1
-                continue
-
-            rel_id = _insert_release(con, rec)
-            known[ih] = rel_id
-            stats["inserted"] += 1
-            stats["files"] += con.execute("SELECT COUNT(*) FROM files WHERE rel_id=?",
-                                          (rel_id,)).fetchone()[0]
-            stats["episodes"] += con.execute("SELECT COUNT(*) FROM episodes WHERE rel_id=?",
-                                             (rel_id,)).fetchone()[0]
-
+    stats["skipped"] = len(errors)
     con.commit()
-    return {"stats": stats, "conflicts": conflicts}
+    return {"stats": stats, "conflicts": conflicts, "errors": errors[:50]}
 
+
+def _ingest_record(con: sqlite3.Connection, rec: dict, known: dict, stats: dict,
+           conflicts: list[tuple]) -> None:
+    removals = rec.get("removals")
+    if removals:
+        for ih in removals:
+            if _delete_release(con, ih):
+                known.pop(ih, None)
+                stats["removed"] += 1
+        if rec.get("info_hash") is None:
+            return
+    stats["records"] += 1
+    ih = rec["info_hash"]
+    if ih in known:
+        rel_id = known[ih]
+        stored = con.execute(
+            "SELECT file_count, size, title, info_name, added_at, cat_parent, cat_site, imdb, "
+            "tmdb, page_url, selective_allowed, source_tag FROM releases WHERE rel_id=?",
+            (rel_id,)).fetchone()
+        payload = records.payload(rec["files"])
+        stored_paths = sorted(r["path"] for r in con.execute(
+            "SELECT path FROM files WHERE rel_id=?", (rel_id,)))
+        payload_paths = sorted(p for p, _ in payload)
+        # identity is the PATH LIST, not just a count and a total: a different list under
+        # one info hash is a conflict, reported and not applied
+        if stored_paths != payload_paths:
+            stats["conflicts"] += 1
+            conflicts.append((ih, rec.get("site_id"), len(stored_paths), len(payload_paths)))
+            return
+        parent, child = records.categories_of(rec.get("categories") or [])
+        want = (rec.get("title"), rec.get("info_name"), rec.get("added_at"), parent, child,
+                rec.get("imdb"), rec.get("tmdb"), rec.get("page_url"),
+                1 if rec.get("selective_allowed") else 0, rec.get("source_tag"))
+        have = (stored["title"], stored["info_name"], stored["added_at"], stored["cat_parent"],
+                stored["cat_site"], stored["imdb"], stored["tmdb"], stored["page_url"],
+                stored["selective_allowed"], stored["source_tag"])
+        if have == want:
+            stats["unchanged"] += 1
+            return
+        _update_release(con, rel_id, rec)
+        stats["updated"] += 1
+        return
+
+    rel_id = _insert_release(con, rec)
+    known[ih] = rel_id
+    stats["inserted"] += 1
+    stats["files"] += con.execute("SELECT COUNT(*) FROM files WHERE rel_id=?",
+                                  (rel_id,)).fetchone()[0]
+    stats["episodes"] += con.execute("SELECT COUNT(*) FROM episodes WHERE rel_id=?",
+                                     (rel_id,)).fetchone()[0]
 
 def refresh_health(con: sqlite3.Connection, catalogue_files: list[pathlib.Path]) -> int:
     now = int(time.time())
     for path in catalogue_files:
         if not path.exists():
             continue
+        # catalogue-<tracker>.json: scope every update by the tracker it came from
+        tracker = (path.name[len("catalogue-"):-len(".json")]
+                   if path.name.startswith("catalogue-") and path.name.endswith(".json") else None)
         for item in json.loads(path.read_text()):
             attrs = item.get("attrs") or {}
 
@@ -292,12 +327,14 @@ def refresh_health(con: sqlite3.Connection, catalogue_files: list[pathlib.Path])
                 return v[0] if v else None
 
             sid = str(item.get("site_id"))
-            con.execute("UPDATE releases SET size_feed=? WHERE site_id=?",
-                        (int(first("size") or 0), sid))
-            con.execute("""UPDATE health SET seeders=?, peers=?, grabs=?, refreshed_at=?
-                           WHERE info_hash = (SELECT info_hash FROM releases WHERE site_id=?)""",
+            tq = " AND tracker=?" if tracker else ""
+            tp = (tracker,) if tracker else ()
+            con.execute(f"UPDATE releases SET size_feed=? WHERE site_id=?{tq}",
+                        (int(first("size") or 0), sid) + tp)
+            con.execute(f"""UPDATE health SET seeders=?, peers=?, grabs=?, refreshed_at=?
+                            WHERE info_hash = (SELECT info_hash FROM releases WHERE site_id=?{tq})""",
                         (int(first("seeders") or 0), int(first("peers") or 0),
-                         int(first("grabs") or 0), now, sid))
+                         int(first("grabs") or 0), now, sid) + tp)
             con.execute("""INSERT OR IGNORE INTO health (info_hash, seeders, peers, grabs, refreshed_at)
                            SELECT info_hash, ?, ?, ?, ? FROM releases WHERE site_id=?""",
                         (int(first("seeders") or 0), int(first("peers") or 0),

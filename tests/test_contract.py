@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import lzma
 import pathlib
+import sqlite3
 import tempfile
 import threading
 import time
@@ -223,7 +224,7 @@ class SingularrCase(unittest.TestCase):
         self.assertEqual(int(items[0].findtext("size")), 3_000_000)
 
     def test_file_api_returns_matching_rows(self):
-        status, body = self.get("/api/search", q="Pilot")
+        status, body = self.get("/api/search", q="Pilot", apikey=self.key)
         self.assertEqual(status, 200)
         data = json.loads(body)
         self.assertEqual(data["total"], 1)
@@ -231,7 +232,7 @@ class SingularrCase(unittest.TestCase):
         self.assertTrue(any("S01E01" in p for p in paths))
 
     def test_files_endpoint(self):
-        status, body = self.get("/api/files", hash=self._hash_of("102"))
+        status, body = self.get("/api/files", hash=self._hash_of("102"), apikey=self.key)
         self.assertEqual(status, 200)
         files = json.loads(body)["files"]
         self.assertEqual(len(files), 1)
@@ -268,7 +269,7 @@ class SingularrCase(unittest.TestCase):
         cm.exception.close()
 
     def test_stats(self):
-        status, body = self.get("/api/stats")
+        status, body = self.get("/api/stats", apikey=self.key)
         data = json.loads(body)
         self.assertEqual(status, 200)
         self.assertEqual(data["releases"], 3)
@@ -583,6 +584,168 @@ class QbProxyCase(unittest.TestCase):
         prios = {f["name"].split("/")[-1]: f["priority"] for f in files}
         self.assertEqual(prios["Twin Show S01E02.mkv"], 1)
         self.assertEqual(prios["Twin Show S02E01.mkv"], 1)
+
+
+# ---------------------------------------------------------------- audit regressions (2027-01-01)
+def new_cfg(prefix: str, port: int = 1):
+    tmp = tempfile.mkdtemp(prefix=prefix)
+    ledger = pathlib.Path(tmp) / "ledger"
+    ledger.mkdir(parents=True)
+    path = pathlib.Path(tmp) / "config.json"
+    json.dump({"db": "db/singularr.db", "ledger_dir": "ledger",
+               "trackers": [{"name": "example", "torznab": "http://127.0.0.1:9/x",
+                             "api_key": "stub", "guid_prefix": "example-"}],
+               "server": {"host": "127.0.0.1", "port": port}}, path.open("w"))
+    return cfgmod.load(path), ledger
+
+
+def ledger_rec(site: str, ih: str, title: str, files, selective: bool = True,
+               cats=("5000", "105000")) -> dict:
+    return {"schema": "singularr/1", "tracker": "example", "site_id": site, "info_hash": ih,
+            "title": title, "info_name": title, "added_at": 1790000000,
+            "size": sum(s for _, s in files), "files": files, "file_count": len(files),
+            "categories": list(cats), "selective_allowed": selective, "private": 1,
+            "piece_length": 262144, "seen_at": 1790000000}
+
+
+class AuditFixCase(unittest.TestCase):
+    """Auth on /api/*, no Host reflection, conflict on the PATH list, delta field updates,
+    chunks are not editions, readback honesty, malformed input, no slice without selective_allowed."""
+
+    def _serve(self, cfg):
+        port = free_port()
+        srv = make_server(cfg, "127.0.0.1", port)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return port
+
+    def test_api_get_needs_the_key_and_ignores_the_host_header(self):
+        cfg, ledger = new_cfg("singularr-audit-auth-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "a" * 40, "Alpha.Show.S01.1080p", [["a1.mkv", 10], ["a2.mkv", 20]])) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        port = self._serve(cfg)
+        key = local_key(cfg)
+        base = f"http://127.0.0.1:{port}"
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(base + "/api/stats", timeout=30)
+        self.assertEqual(cm.exception.code, 401)
+        with urllib.request.urlopen(f"{base}/api/stats?apikey={key}", timeout=30) as r:
+            self.assertEqual(r.status, 200)
+        req = urllib.request.Request(f"{base}/torznab/api?t=search&apikey={key}",
+                                     headers={"Host": "evil.example"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = r.read().decode()
+        self.assertIn(f"{base}/torznab/api", body)
+        self.assertNotIn("evil.example", body)
+
+    def test_conflict_is_decided_on_the_path_list(self):
+        cfg, ledger = new_cfg("singularr-audit-conflict-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "d" * 40, "Dup.Film.2024", [["x.mkv", 1000], ["y.nfo", 100]])) + "\n")
+        self.assertEqual(run_build(cfg, log=lambda *a: None)["inserted"], 1)
+        # same info hash, same count (2), same total bytes (1100) — only a path differs
+        (ledger / "delta-2027-01-03.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "d" * 40, "Dup.Film.2024.Renamed", [["x2.mkv", 1000], ["y.nfo", 100]])) + "\n")
+        res = run_build(cfg, log=lambda *a: None)
+        self.assertEqual(res["conflicts"], 1)
+        con = sqlite3.connect(cfg.db)
+        paths = [r[0] for r in con.execute("SELECT path FROM files")]
+        con.close()
+        self.assertIn("x.mkv", paths)
+        self.assertNotIn("x2.mkv", paths)
+
+    def test_delta_updates_fields_even_when_the_title_is_unchanged(self):
+        cfg, ledger = new_cfg("singularr-audit-update-")
+        files = [["x.mkv", 1000]]
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "e" * 40, "Moved.Film.2024", files, cats=("2000", "102000"))) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        (ledger / "delta-2027-01-03.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "e" * 40, "Moved.Film.2024", files, cats=("5000", "105000"))) + "\n")
+        res = run_build(cfg, log=lambda *a: None)
+        self.assertEqual(res["updated"], 1)
+        con = sqlite3.connect(cfg.db)
+        cats = con.execute("SELECT cat_parent, cat_site FROM releases").fetchone()
+        con.close()
+        self.assertEqual(cats[0], "5000")
+
+    def test_fetch_chunks_are_not_ingested_as_editions(self):
+        cfg, ledger = new_cfg("singularr-audit-chunks-")
+        files = [["z.mkv", 10]]
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "f" * 40, "Chunk.Film.2024", files)) + "\n")
+        cfg.chunks_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.chunks_dir / "example-20270101-000000.ndjson").write_text(json.dumps(
+            ledger_rec("1", "f" * 40, "Chunk.Film.2024", files)) + "\n")
+        (ledger / "delta-2027-01-02.ndjson").write_text(
+            json.dumps({"schema": "singularr/1", "tracker": "example", "removals": ["f" * 40]}) + "\n")
+        res = run_build(cfg, log=lambda *a: None)
+        self.assertEqual(res["removed"], 1)
+        self.assertEqual(res["releases"], 0, "a chunk still holding the record must not resurrect it")
+
+    def test_slice_readback_mismatch_is_not_marked_applied(self):
+        from singularr import slices
+        cfg, ledger = new_cfg("singularr-audit-readback-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "1", "1" * 40, "Twin.Show.S01-S02.1080p",
+            [["S01/Twin Show S01E01.mkv", 100], ["S02/Twin Show S02E01.mkv", 100]])) + "\n")
+        run_build(cfg, log=lambda *a: None)
+
+        class DeafQb(FakeQb):
+            def file_prio(self, h, ids, prio):
+                pass                      # ignores the call: the read-back cannot match
+
+        qb = DeafQb(["Twin.Show.S01-S02.1080p/S01/Twin Show S01E01.mkv",
+                     "Twin.Show.S01-S02.1080p/S02/Twin Show S02E01.mkv"])
+        slices.record_intent(cfg, "1" * 40, 1, "1")
+        self.assertEqual(slices.watch_once(cfg, qb), 0)
+        con = sqlite3.connect(cfg.db)
+        applied = con.execute("SELECT applied FROM pending_slice").fetchone()[0]
+        con.close()
+        self.assertEqual(applied, 0, "a readback mismatch must leave the intent at applied=0")
+
+    def test_record_intent_keeps_an_applied_season(self):
+        from singularr import slices
+        cfg, _ledger = new_cfg("singularr-audit-intent-")
+        run_build(cfg, log=lambda *a: None)              # creates the db + pending_slice table
+        slices.record_intent(cfg, "9" * 40, 1, "1")
+        con = sqlite3.connect(cfg.db)
+        con.execute("UPDATE pending_slice SET applied=1 WHERE info_hash=? AND season=?", ("9" * 40, 1))
+        con.commit()
+        con.close()
+        slices.record_intent(cfg, "9" * 40, 1, "1")       # the arr asks for S01 again
+        con = sqlite3.connect(cfg.db)
+        applied = con.execute("SELECT applied FROM pending_slice WHERE info_hash=? AND season=?",
+                              ("9" * 40, 1)).fetchone()[0]
+        con.close()
+        self.assertEqual(applied, 1, "re-recording a season must not reset applied")
+
+    def test_malformed_ledger_line_is_skipped_not_fatal(self):
+        cfg, ledger = new_cfg("singularr-audit-badline-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(
+            json.dumps(ledger_rec("1", "7" * 40, "Good.One.2024", [["one.mkv", 10]])) + "\n"
+            + '{"truncated": ' + "\n"
+            + json.dumps(ledger_rec("2", "8" * 40, "Good.Two.2024", [["two.mkv", 10]])) + "\n")
+        res = run_build(cfg, log=lambda *a: None)
+        self.assertEqual(res["inserted"], 2)
+
+    def test_bencode_rejects_deep_nesting(self):
+        with self.assertRaises(ValueError):
+            bencode.bdecode(b"l" * 5000 + b"e" * 5000, 0)
+
+    def test_non_selective_pack_is_not_sliced(self):
+        cfg, ledger = new_cfg("singularr-audit-noslice-")
+        (ledger / "snapshot-2027-01-01.ndjson").write_text(json.dumps(ledger_rec(
+            "3", "c" * 40, "NoSelect.Pack.S01-S02.1080p",
+            [["S01/NS S01E01.mkv", 1000], ["S02/NS S02E01.mkv", 1000]], selective=False)) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        port = self._serve(cfg)
+        key = local_key(cfg)
+        url = f"http://127.0.0.1:{port}/torznab/api?t=tvsearch&season=1&apikey={key}"
+        with urllib.request.urlopen(url, timeout=30) as r:
+            body = r.read().decode()
+        self.assertNotIn("-s01", body, "a pack the tracker did not mark selective must not be sliced")
 
 
 if __name__ == "__main__":

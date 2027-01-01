@@ -19,7 +19,6 @@ cross-origin one.
 """
 from __future__ import annotations
 
-import re
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +28,8 @@ from .build import connect
 from .config import Config
 
 RELAY_HEADERS = ("cookie", "content-type", "user-agent")
+CSRF_HEADERS = ("origin", "referer")
+MAX_BODY = 32 * 1024 * 1024
 
 
 def torrent_infohash(blob: bytes) -> str | None:
@@ -75,11 +76,22 @@ class QbProxyHandler(BaseHTTPRequestHandler):
         upstream = self.cfg.qbittorrent.get("url", "").rstrip("/")
         if not upstream:
             return self._send(502, b"no qbittorrent.url configured", "text/plain")
+        if self.headers.get("Transfer-Encoding"):
+            return self._send(411, b"Content-Length required", "text/plain")
         n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_BODY:
+            return self._send(413, b"body too large", "text/plain")
         body = self.rfile.read(n) if n else None
         if method == "POST" and self.path.startswith("/api/v2/torrents/add") and self._swallow_duplicate(body or b""):
             return
         headers = {k: v for k, v in self.headers.items() if k.lower() in RELAY_HEADERS}
+        if "/torrents/add" not in self.path:
+            # qBittorrent's CSRF check wants a same-origin Referer/Origin; the arr's own one points
+            # at the proxy, so relay it rewritten to the upstream origin instead of dropping it
+            own = f"http://{self.headers.get('Host', '')}"
+            for k, v in self.headers.items():
+                if k.lower() in CSRF_HEADERS:
+                    headers[k] = v.replace(own, upstream)
         req = urllib.request.Request(upstream + self.path, data=body, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
@@ -124,12 +136,13 @@ class QbProxyHandler(BaseHTTPRequestHandler):
         seasons = sorted({r["season"] for r in rows})
         status = slices.apply_slice(self.cfg, qb, ih, seasons, rel["rel_id"], rel["info_name"])
         print(f"   qbproxy: duplicate add {ih[:12]} swallowed, {status}", flush=True)
-        con = connect(self.cfg.db)
-        try:
-            con.execute("UPDATE pending_slice SET applied=1 WHERE info_hash=?", (ih,))
-            con.commit()
-        finally:
-            con.close()
+        if status.startswith("ok"):                # only a clean readback counts as applied
+            con = connect(self.cfg.db)
+            try:
+                con.execute("UPDATE pending_slice SET applied=1 WHERE info_hash=?", (ih,))
+                con.commit()
+            finally:
+                con.close()
         self._send(200, b"Ok.", "text/plain")
         return True
 

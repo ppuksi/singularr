@@ -137,17 +137,19 @@ def catalogue_pass(tz: Torznab, log=print) -> list[dict]:
         if status != 200:
             log(f"   catalogue offset={offset} -> HTTP {status}, stopping")
             break
-        total, items = parse_feed(body, tz.t)
-        if total is None:
-            total = 0
-            log(f"   catalogue: tracker reports 0 or no total")
+        page_total, items = parse_feed(body, tz.t)
+        if page_total:                      # a page without <total> must not reset a known total
+            total = page_total
         if not items:
             break
         for it in items:
             seen[it["site_id"]] = it
         offset += len(items)
-        log(f"   catalogue: offset={offset} collected={len(seen)}")
-        if offset >= total:
+        log(f"   catalogue: offset={offset} collected={len(seen)}"
+            + (" (tracker reports no total: paging until a short page)" if total is None else ""))
+        if total is not None and offset >= total:
+            break
+        if total is None and len(items) < tz.t.page_size:
             break
     return list(seen.values())
 
@@ -225,5 +227,15 @@ def run_fetch(cfg: Config, tracker_name: str | None = None, log=print,
                 fh.flush()
                 log(f"   {i}/{len(todo)} ok={ok} dead={dead_new} bad={bad}")
     dead_path.write_text(json.dumps(dead, indent=0))
+
+    # the chunk under ledger/chunks is the fetch's resume store; the ledger EDITION is what
+    # `build` ingests. Keeping them separate matters: a chunk still holding a record must not
+    # resurrect it after a delta removed it.
+    edition = None
+    if out.exists() and out.stat().st_size > 0:
+        edition = cfg.ledger_dir / f"delta-{ts}.ndjson"
+        edition.write_bytes(out.read_bytes())
+        log(f"   ledger edition: {edition.name}")
     return {"ok": ok, "dead": dead_new, "errors": bad, "chunk": str(out),
+            "edition": str(edition) if edition else None,
             "catalogue": len(cat), "known": len(known)}

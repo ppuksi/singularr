@@ -63,10 +63,18 @@ def seasons_of(cfg: Config, rel_id: int) -> list[dict]:
 
 
 def record_intent(cfg: Config, info_hash: str, season: int, site_id: str | None) -> None:
+    """Record a slice intent. A season already applied stays applied (re-recording must not reset it)."""
     con = _conn(cfg)
     try:
-        con.execute("INSERT OR REPLACE INTO pending_slice (info_hash, season, site_id, created_at, applied) "
-                    "VALUES (?,?,?,?,0)", (info_hash, season, site_id, int(time.time())))
+        row = con.execute("SELECT applied FROM pending_slice WHERE info_hash=? AND season=?",
+                          (info_hash, season)).fetchone()
+        if row and row["applied"] == 1:
+            con.execute("UPDATE pending_slice SET created_at=?, site_id=? WHERE info_hash=? AND season=?",
+                        (int(time.time()), site_id, info_hash, season))
+        else:
+            con.execute("INSERT OR REPLACE INTO pending_slice "
+                        "(info_hash, season, site_id, created_at, applied) VALUES (?,?,?,?,0)",
+                        (info_hash, season, site_id, int(time.time())))
         con.commit()
     finally:
         con.close()
@@ -121,9 +129,12 @@ def apply_slice(cfg: Config, qb, info_hash: str, seasons: list[int], rel_id: int
     qb.file_prio(info_hash, sel, 1)
     check = {f["index"]: f["priority"] for f in qb.files(info_hash)}
     ok = all(check.get(i) == 1 for i in sel) and all(check.get(i) == 0 for i in all_ids if i not in sel)
+    if not ok:
+        # never start with "ok": the caller marks the intent applied only on a clean readback
+        return (f"readback mismatch: seasons {sorted(set(seasons))} -> {len(sel)}/{len(all_ids)} "
+                f"files kept" + (f", {len(missed)} paths unmatched" if missed else ""))
     return (f"ok: seasons {sorted(set(seasons))} -> {len(sel)}/{len(all_ids)} files kept"
-            + (f", {len(missed)} paths unmatched" if missed else "")
-            + ("" if ok else " (priority readback mismatch)"))
+            + (f", {len(missed)} paths unmatched" if missed else ""))
 
 
 def watch_once(cfg: Config, qb) -> int:

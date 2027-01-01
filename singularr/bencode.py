@@ -4,28 +4,39 @@ from __future__ import annotations
 import hashlib
 
 
-def bdecode(data: bytes, i: int = 0):
+MAX_DEPTH = 64                 # a torrent is 3-4 levels deep; anything deeper is hostile
+MAX_STRING = 64 * 1024 * 1024  # a single piece string cannot exceed this in a sane torrent
+MAX_INT_DIGITS = 20
+
+
+def bdecode(data: bytes, i: int = 0, _depth: int = 0):
+    if _depth > MAX_DEPTH:
+        raise ValueError("bencode nested too deeply")
     c = data[i:i + 1]
     if c == b"d":
         i += 1
         out = {}
         while data[i:i + 1] != b"e":
-            k, i = bdecode(data, i)
-            v, i = bdecode(data, i)
+            k, i = bdecode(data, i, _depth + 1)
+            v, i = bdecode(data, i, _depth + 1)
             out[k] = v
         return out, i + 1
     if c == b"l":
         i += 1
         out = []
         while data[i:i + 1] != b"e":
-            v, i = bdecode(data, i)
+            v, i = bdecode(data, i, _depth + 1)
             out.append(v)
         return out, i + 1
     if c == b"i":
         j = data.index(b"e", i)
+        if j - i - 1 > MAX_INT_DIGITS:
+            raise ValueError("bencode integer too long")
         return int(data[i + 1:j]), j + 1
     j = data.index(b":", i)
     n = int(data[i:j])
+    if n < 0 or n > MAX_STRING:
+        raise ValueError("bencode string length out of range")
     return data[j + 1:j + 1 + n], j + 1 + n
 
 
