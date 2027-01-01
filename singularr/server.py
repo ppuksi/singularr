@@ -413,6 +413,10 @@ def run_server(cfg: Config, host: str | None = None, port: int | None = None) ->
     srv = make_server(cfg, host, port)
     stop = threading.Event()
     threading.Thread(target=slices.watcher, args=(cfg, stop), daemon=True).start()
+    if cfg.qb_proxy_port and cfg.qbittorrent.get("url"):
+        from . import qbproxy
+        qbsrv = qbproxy.run_proxy(cfg, host, cfg.qb_proxy_port)
+        threading.Thread(target=qbsrv.serve_forever, daemon=True).start()
     print(f"singularr listening on http://{cfg.host}:{cfg.port}  (db {cfg.db})", flush=True)
     try:
         srv.serve_forever()

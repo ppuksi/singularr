@@ -34,6 +34,7 @@ class Config:
     ledger_dir: pathlib.Path = None
     host: str = "127.0.0.1"
     port: int = 8895
+    qb_proxy_port: int = 0             # 0 = no qBittorrent proxy
     qbittorrent: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -72,6 +73,7 @@ def load(path: str | pathlib.Path | None = None) -> Config:
     server = raw.get("server", {})
     cfg = Config(path=p, root=root, trackers=trackers,
                  host=server.get("host", "127.0.0.1"), port=int(server.get("port", 8895)),
+                 qb_proxy_port=int(server.get("qb_proxy_port", 0)),
                  qbittorrent=raw.get("qbittorrent", {}))
     if raw.get("db"):
         cfg.db = (root / raw["db"]).resolve()

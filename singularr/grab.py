@@ -50,10 +50,12 @@ class Qb:
         req = urllib.request.Request(self.url + path, data=body, headers=hdrs)
         with self.op.open(req, timeout=60) as r:
             raw = r.read()
-        text = raw.decode("utf-8", "replace")
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            return ""
         if text[:1] in "[{":
             return json.loads(text)
-        return text.strip()
+        return text
 
     def login(self):
         if not (self.user and self.password):

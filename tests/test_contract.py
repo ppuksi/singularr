@@ -485,5 +485,105 @@ class MultiGrabCase(unittest.TestCase):
                          "the second season must grow the selection, not replace it")
 
 
+class QbProxyCase(unittest.TestCase):
+    """A repeated add of a pack the client already holds is answered Ok. and grows the slice."""
+
+    def test_duplicate_add_is_swallowed_and_selection_grows(self):
+        import http.server
+        import threading
+        import urllib.request
+        from singularr import qbproxy, slices
+
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="singularr-qbproxy-"))
+        torrent = make_torrent("Twin.Show.S01-S02.1080p",
+                               [("S01/Twin Show S01E01.mkv", 100), ("S01/Twin Show S01E02.mkv", 100),
+                                ("S02/Twin Show S02E01.mkv", 100)], private=1)
+        ih = qbproxy.torrent_infohash(torrent)
+        self.assertEqual(len(ih), 40)
+
+        files = [{"index": 0, "name": "Twin.Show.S01-S02.1080p/S01/Twin Show S01E01.mkv",
+                  "size": 100, "priority": 1, "progress": 0.0},
+                 {"index": 1, "name": "Twin.Show.S01-S02.1080p/S01/Twin Show S01E02.mkv",
+                  "size": 100, "priority": 1, "progress": 0.0},
+                 {"index": 2, "name": "Twin.Show.S01-S02.1080p/S02/Twin Show S02E01.mkv",
+                  "size": 100, "priority": 1, "progress": 0.0}]
+        calls = []
+
+        class StubQb(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a): pass
+            def _out(self, body=b"", code=200, ctype="application/json"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_GET(self):
+                calls.append(("GET", self.path))
+                if self.path.startswith("/api/v2/torrents/info"):
+                    self._out(json.dumps([{"hash": ih, "name": "Twin.Show"}]).encode())
+                elif self.path.startswith("/api/v2/torrents/files"):
+                    self._out(json.dumps(files).encode())
+                else:
+                    self._out(b"5.3.0", ctype="text/plain")
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                calls.append(("POST", self.path))
+                if self.path.startswith("/api/v2/torrents/filePrio"):
+                    ids = set(int(x) for x in urllib.parse.parse_qs(body.decode()).get("id", [""])[0].split("|") if x)
+                    prio = int(urllib.parse.parse_qs(body.decode()).get("priority", ["0"])[0])
+                    for f in files:
+                        if f["index"] in ids: f["priority"] = prio
+                    self._out(b"")
+                elif self.path.startswith("/api/v2/torrents/add"):
+                    self._out(b"Fails.", ctype="text/plain")   # the real client's 409 for a duplicate
+                else:
+                    self._out(b"Ok.", ctype="text/plain")
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", free_port()), StubQb)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.shutdown)
+
+        cfg_path = tmp / "config.json"
+        json.dump({"db": "db/singularr.db", "ledger_dir": "ledger", "trackers": [],
+                   "server": {"host": "127.0.0.1", "port": 1},
+                   "qbittorrent": {"url": f"http://127.0.0.1:{upstream.server_address[1]}",
+                                   "username": "u", "password": "p"}}, cfg_path.open("w"))
+        cfg = cfgmod.load(cfg_path)
+        cfg.ledger_dir.mkdir(parents=True)
+        rec = {"schema": "singularr/1", "tracker": "example", "site_id": "1", "info_hash": ih,
+               "title": "Twin.Show.S01-S02.1080p", "info_name": "Twin.Show.S01-S02.1080p",
+               "added_at": 1790000000, "size": 300, "categories": ["5000", "105000"],
+               "selective_allowed": True, "file_count": 3,
+               "files": [["S01/Twin Show S01E01.mkv", 100], ["S01/Twin Show S01E02.mkv", 100],
+                         ["S02/Twin Show S02E01.mkv", 100]]}
+        (cfg.ledger_dir / "snapshot-2027-01-01.ndjson").write_text(json.dumps(rec) + "\n")
+        run_build(cfg, log=lambda *a: None)
+        slices.record_intent(cfg, ih, 1, "1")
+        slices.record_intent(cfg, ih, 2, "1")
+
+        proxy = qbproxy.make_proxy(cfg, "127.0.0.1", free_port())
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.addCleanup(proxy.shutdown)
+        base = f"http://127.0.0.1:{proxy.server_address[1]}"
+
+        boundary = "----singularr-test"
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="torrents"; '
+                f'filename="pack.torrent"\r\nContent-Type: application/x-bittorrent\r\n\r\n').encode()
+        body += torrent + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(base + "/api/v2/torrents/add", data=body, method="POST",
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.read().strip(), b"Ok.")
+
+        self.assertFalse([c for c in calls if c[1].startswith("/api/v2/torrents/add")],
+                         "the duplicate add must not reach qBittorrent")
+        prios = {f["name"].split("/")[-1]: f["priority"] for f in files}
+        self.assertEqual(prios["Twin Show S01E02.mkv"], 1)
+        self.assertEqual(prios["Twin Show S02E01.mkv"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

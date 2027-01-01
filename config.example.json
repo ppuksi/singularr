@@ -1,7 +1,6 @@
 {
   "db": "db/singularr.db",
   "ledger_dir": "ledger",
-
   "trackers": [
     {
       "name": "example",
@@ -14,12 +13,11 @@
       "quota_reserve": 3
     }
   ],
-
   "server": {
     "host": "127.0.0.1",
-    "port": 8895
+    "port": 8895,
+    "qb_proxy_port": 8896
   },
-
   "qbittorrent": {
     "url": "http://127.0.0.1:8080",
     "category": "singularr",

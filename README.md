@@ -23,6 +23,13 @@ every `.torrent` still comes from the tracker with your own passkey.
 - `selective_allowed` is enforced: a part-grab of a release the tracker did not mark is refused.
 - File API: `/api/search` returns the matching file rows, `/api/files?hash=` lists one release.
 - Grab: take only the files you pick out of a pack (`add stopped` → `filePrio` 0/1 → resume → verify).
+- qBittorrent proxy (`server.qb_proxy_port`, optional): lets an arr add the same pack again for a
+  later season. The duplicate is recognised by info hash **before** the client sees it: the season
+  selection is grown on the torrent already there and the proxy answers `200 Ok.` instead of
+  qBittorrent's `409 Conflict`, so the arr keeps its queue item and imports normally. Point the
+  arr's qBittorrent download client at the proxy and assign that client to the Singularr indexer
+  (both Sonarr and Radarr support a per-indexer download client), leaving every other indexer on
+  the direct client.
 
 ## Install
 
@@ -118,7 +125,7 @@ its files, episodes, health row and search entry.
 python3 -m unittest discover -s tests -v
 ```
 
-19 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
+20 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
 search, episode matching, padding excluded from size, the file API, the grab dry run, stats;
 plus xz snapshot + delta removals, path indexing past 400 files per release, exact-path selection,
 `selective_allowed` enforcement, the multi-season slice and a two-season multi-grab.
@@ -129,11 +136,12 @@ plus xz snapshot + delta removals, path indexing past 400 files per release, exa
   ledger (snapshot + delta) removes that cost — that is what the format in `docs/PROTOCOL.md` is for.
 - `grab` needs qBittorrent 5.x and credentials in env; the seed-ratio call is best effort because
   `torrents/setShareLimits` changed shape across 5.x.
-- qBittorrent 5.3 answers HTTP 409 to a duplicate add. A second season from the same pack is not
-  re-added: the watcher grows the selection on the torrent already in the client (which is the
-  picker's behaviour too). An arr that tries to add the same hash again sees that 409 in its
-  history, so the season imported by that grab may need a manual import or a
-  `DownloadedEpisodesScan` command.
+- qBittorrent 5.3 answers HTTP 409 to a duplicate add. Without the qB proxy the second season of
+  a pack is still downloaded (the watcher grows the selection), but the arr records a failed grab
+  and has no queue item for that season, so it needs a manual import. With `server.qb_proxy_port`
+  set and the arr pointed at the proxy, the add is answered `Ok.` and tracked normally.
+- qBittorrent reports `progress` over the **selected** bytes (`(size - amount_left) / size`), so a
+  partially-selected pack reaches 100% when its wanted files finish and the arr imports it.
 - No settings UI. Configuration is the JSON file.
 - Health numbers (seeders, peers, grabs) are a snapshot from the last catalogue pass.
 
