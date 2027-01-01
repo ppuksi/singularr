@@ -1,20 +1,38 @@
-"""Ledger NDJSON -> SQLite (+ FTS5).
+"""Ledger files -> SQLite (+ FTS5).
 
-Idempotent. A release already in the database is skipped; a release whose file list differs
-from the stored one is reported and NOT overwritten (a file list is immutable for a given info
-hash, so a difference means a broken ledger, not an edit). Health (seeders/peers/grabs) comes
-from the catalogue snapshot on every run, because it changes minute to minute and never
-belongs in the ledger.
+Reads every ledger file under the ledger directory: `.ndjson`, `.ndjson.xz`, `.ndjson.gz`
+(and the `.jsonl` spellings). A snapshot carries one record per release; a delta carries changed
+records plus an optional `removals` list. Both are the same shape, so a delta is just another file
+in order.
+
+Rules:
+
+- A release already in the database with the SAME file list is updated in place: the mutable
+  fields (title, categories, added_at, page_url, ids, selective_allowed) take the new values and
+  the file rows are left alone.
+- A release whose file list DIFFERS for one info hash is reported as a conflict and NOT
+  overwritten: the file list is part of the info dict, so it cannot change for that hash.
+- `removals` deletes the release together with its files, episodes, health, slice intent and
+  FTS row.
+- Health (seeders/peers/grabs) is loaded from the catalogue snapshot every run: it changes
+  minute to minute and never belongs in the ledger.
+- Every file path of every release is indexed. There is no per-release limit on indexed paths.
 """
 from __future__ import annotations
 
+import gzip
 import json
+import lzma
 import pathlib
+import re
 import sqlite3
 import time
 
 from . import records
 from .config import Config
+
+LEDGER_SUFFIXES = (".ndjson", ".ndjson.xz", ".ndjson.gz", ".jsonl", ".jsonl.xz", ".jsonl.gz")
+EDITION_DATE = re.compile(r"(\d{4})[-_]?(\d{2})[-_]?(\d{2})")
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -46,6 +64,7 @@ CREATE TABLE IF NOT EXISTS releases (
 );
 CREATE INDEX IF NOT EXISTS idx_rel_added ON releases(added_at DESC);
 CREATE INDEX IF NOT EXISTS idx_rel_site  ON releases(tracker, site_id);
+CREATE INDEX IF NOT EXISTS idx_rel_hash  ON releases(info_hash);
 
 CREATE TABLE IF NOT EXISTS files (
   rel_id    INTEGER NOT NULL,
@@ -73,6 +92,15 @@ CREATE TABLE IF NOT EXISTS health (
   refreshed_at INTEGER
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS pending_slice (
+  info_hash  TEXT NOT NULL,
+  season     INTEGER NOT NULL,
+  site_id    TEXT,
+  created_at INTEGER NOT NULL,
+  applied    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (info_hash, season)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS releases_fts USING fts5(
@@ -89,73 +117,163 @@ def connect(path: pathlib.Path) -> sqlite3.Connection:
     return con
 
 
-def ingest(con: sqlite3.Connection, chunks_dir: pathlib.Path, rebuild: bool = False) -> dict:
+# ------------------------------------------------------------------ ledger reading
+def _open_ledger(path: pathlib.Path):
+    if path.name.endswith(".xz"):
+        return lzma.open(path, "rt", encoding="utf-8")
+    if path.name.endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return path.open("r", encoding="utf-8")
+
+
+def iter_ledger(path: pathlib.Path):
+    with _open_ledger(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                yield json.loads(line)
+
+
+def ledger_files(cfg: Config) -> list[pathlib.Path]:
+    """Every ledger file under the ledger directory, applied in edition order.
+
+    A delta is only meaningful after the snapshot it was cut from, so files sort by the date in
+    their name first (snapshot before delta on the same day), then by name.
+    """
+    if not cfg.ledger_dir.exists():
+        return []
+    found = [p for p in cfg.ledger_dir.rglob("*")
+             if p.is_file() and p.name.endswith(LEDGER_SUFFIXES)]
+
+    def order(p: pathlib.Path):
+        m = EDITION_DATE.search(p.name)
+        date = (m.group(1), m.group(2), m.group(3)) if m else ("0000", "00", "00")
+        low = p.name.lower()
+        rank = 0 if "snapshot" in low else 1 if "delta" in low else 2
+        return (date, rank, p.name)
+
+    return sorted(found, key=order)
+
+
+# ------------------------------------------------------------------ ingest
+def _delete_release(con: sqlite3.Connection, info_hash: str) -> bool:
+    row = con.execute("SELECT rel_id FROM releases WHERE info_hash=?", (info_hash,)).fetchone()
+    if not row:
+        return False
+    rel_id = row["rel_id"]
+    con.execute("DELETE FROM files WHERE rel_id=?", (rel_id,))
+    con.execute("DELETE FROM episodes WHERE rel_id=?", (rel_id,))
+    con.execute("DELETE FROM releases_fts WHERE rowid=?", (rel_id,))
+    con.execute("DELETE FROM health WHERE info_hash=?", (info_hash,))
+    con.execute("DELETE FROM pending_slice WHERE info_hash=?", (info_hash,))
+    con.execute("DELETE FROM releases WHERE rel_id=?", (rel_id,))
+    return True
+
+
+def _upsert_fts(con: sqlite3.Connection, rel_id: int, title: str, paths: list[str]) -> None:
+    con.execute("DELETE FROM releases_fts WHERE rowid=?", (rel_id,))
+    con.execute("INSERT INTO releases_fts (rowid, title, files_text) VALUES (?,?,?)",
+                (rel_id, records.normalise_text(title or ""), records.normalise_text(" ".join(paths))))
+
+
+def _insert_release(con: sqlite3.Connection, rec: dict) -> int:
+    files = records.payload(rec["files"])
+    parent, child = records.categories_of(rec.get("categories") or [])
+    cur = con.execute(
+        """INSERT INTO releases (info_hash, tracker, site_id, title, info_name, added_at,
+               size, cat_parent, cat_site, imdb, tmdb, page_url, file_count, media_count,
+               selective_allowed, private, piece_length, source_tag, first_seen)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (rec["info_hash"], rec["tracker"], rec["site_id"], rec["title"], rec.get("info_name"),
+         rec.get("added_at"), sum(s for _, s in files), parent, child, rec.get("imdb"),
+         rec.get("tmdb"), rec.get("page_url"), len(files), 0,
+         1 if rec.get("selective_allowed") else 0, int(rec.get("private") or 0),
+         rec.get("piece_length"), rec.get("source_tag"), rec.get("seen_at")))
+    rel_id = cur.lastrowid
+
+    media = 0
+    epi_rows = []
+    for idx, (path, size) in enumerate(files):
+        ext, kind = records.classify(path)
+        if kind in ("video", "audio"):
+            media += 1
+        con.execute("INSERT OR REPLACE INTO files (rel_id, idx, path, size, ext, kind) "
+                    "VALUES (?,?,?,?,?,?)", (rel_id, idx, path, size, ext, kind))
+        if kind in ("video", "audio"):
+            for season, ep in records.episodes_of(path, rec.get("title") or ""):
+                epi_rows.append((rel_id, season, ep, path, size))
+    if epi_rows:
+        con.executemany("INSERT OR IGNORE INTO episodes (rel_id, season, episode, path, size) "
+                        "VALUES (?,?,?,?,?)", epi_rows)
+    con.execute("UPDATE releases SET media_count=? WHERE rel_id=?", (media, rel_id))
+    _upsert_fts(con, rel_id, rec["title"], [p for p, _ in files])
+    return rel_id
+
+
+def _update_release(con: sqlite3.Connection, rel_id: int, rec: dict) -> None:
+    """Same info hash, same file list: refresh the mutable fields and the FTS row."""
+    parent, child = records.categories_of(rec.get("categories") or [])
+    con.execute(
+        """UPDATE releases SET title=?, info_name=?, added_at=?, cat_parent=?, cat_site=?,
+               imdb=?, tmdb=?, page_url=?, selective_allowed=?, source_tag=?
+           WHERE rel_id=?""",
+        (rec["title"], rec.get("info_name"), rec.get("added_at"), parent, child,
+         rec.get("imdb"), rec.get("tmdb"), rec.get("page_url"),
+         1 if rec.get("selective_allowed") else 0, rec.get("source_tag"), rel_id))
+    rows = con.execute("SELECT path FROM files WHERE rel_id=? ORDER BY idx", (rel_id,)).fetchall()
+    _upsert_fts(con, rel_id, rec["title"], [r["path"] for r in rows])
+
+
+def ingest(con: sqlite3.Connection, files: list[pathlib.Path], rebuild: bool = False) -> dict:
     if rebuild:
         con.executescript(
             "DROP TABLE IF EXISTS releases_fts; DROP TABLE IF EXISTS files;"
             "DROP TABLE IF EXISTS episodes; DROP TABLE IF EXISTS releases;"
-            "DROP TABLE IF EXISTS health;")
+            "DROP TABLE IF EXISTS health; DROP TABLE IF EXISTS pending_slice;")
         con.executescript(SCHEMA)
 
-    known = {r["info_hash"]: r["rel_id"] for r in con.execute("SELECT info_hash, rel_id FROM releases")}
-    stats = {"records": 0, "inserted": 0, "skipped": 0, "conflicts": 0, "files": 0, "episodes": 0}
+    known = {r["info_hash"]: r["rel_id"]
+             for r in con.execute("SELECT info_hash, rel_id FROM releases")}
+    stats = {"records": 0, "inserted": 0, "updated": 0, "unchanged": 0,
+             "conflicts": 0, "removed": 0, "files": 0, "episodes": 0}
     conflicts: list[tuple] = []
 
-    for chunk in sorted(chunks_dir.glob("*.ndjson")):
-        with chunk.open() as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                rec = json.loads(line)
-                stats["records"] += 1
-                ih = rec["info_hash"]
-                if ih in known:
-                    stats["skipped"] += 1
-                    stored = con.execute("SELECT file_count, size FROM releases WHERE rel_id=?",
-                                         (known[ih],)).fetchone()
-                    if stored and (stored["file_count"] != rec["file_count"] or stored["size"] != rec["size"]):
-                        stats["conflicts"] += 1
-                        conflicts.append((ih, rec.get("site_id"), stored["file_count"], rec["file_count"]))
-                    continue
+    for path in files:
+        for rec in iter_ledger(path):
+            removals = rec.get("removals")
+            if removals:
+                for ih in removals:
+                    if _delete_release(con, ih):
+                        known.pop(ih, None)
+                        stats["removed"] += 1
+                continue
 
-                files = records.payload(rec["files"])
-                parent, child = records.categories_of(rec.get("categories") or [])
-                size_payload = sum(s for _, s in files)
-                cur = con.execute(
-                    """INSERT INTO releases (info_hash, tracker, site_id, title, info_name, added_at,
-                           size, cat_parent, cat_site, imdb, tmdb, page_url, file_count, media_count,
-                           selective_allowed, private, piece_length, source_tag, first_seen)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (ih, rec["tracker"], rec["site_id"], rec["title"], rec.get("info_name"),
-                     rec.get("added_at"), size_payload, parent, child, rec.get("imdb"),
-                     rec.get("tmdb"), rec.get("page_url"), len(files), 0,
-                     1 if rec.get("selective_allowed") else 0, int(rec.get("private") or 0),
-                     rec.get("piece_length"), rec.get("source_tag"), rec.get("seen_at")))
-                rel_id = cur.lastrowid
-                known[ih] = rel_id
-                stats["inserted"] += 1
+            stats["records"] += 1
+            ih = rec["info_hash"]
+            if ih in known:
+                rel_id = known[ih]
+                stored = con.execute("SELECT file_count, size, title FROM releases WHERE rel_id=?",
+                                     (rel_id,)).fetchone()
+                payload = records.payload(rec["files"])
+                if (stored["file_count"] != len(payload)
+                        or stored["size"] != sum(s for _, s in payload)):
+                    stats["conflicts"] += 1
+                    conflicts.append((ih, rec.get("site_id"), stored["file_count"], len(payload)))
+                    continue
+                if stored["title"] == rec.get("title"):
+                    stats["unchanged"] += 1
+                    continue
+                _update_release(con, rel_id, rec)
+                stats["updated"] += 1
+                continue
 
-                media = 0
-                epi_rows = []
-                for idx, (path, size) in enumerate(files):
-                    ext, kind = records.classify(path)
-                    if kind in ("video", "audio"):
-                        media += 1
-                    con.execute("INSERT OR REPLACE INTO files (rel_id, idx, path, size, ext, kind) "
-                                "VALUES (?,?,?,?,?,?)", (rel_id, idx, path, size, ext, kind))
-                    stats["files"] += 1
-                    if kind in ("video", "audio"):
-                        for season, ep in records.episodes_of(path, rec.get("title") or ""):
-                            epi_rows.append((rel_id, season, ep, path, size))
-                if epi_rows:
-                    con.executemany("INSERT OR IGNORE INTO episodes (rel_id, season, episode, path, size) "
-                                    "VALUES (?,?,?,?,?)", epi_rows)
-                    stats["episodes"] += len(epi_rows)
-                con.execute("UPDATE releases SET media_count=? WHERE rel_id=?", (media, rel_id))
-                con.execute("INSERT INTO releases_fts (rowid, title, files_text) VALUES (?,?,?)",
-                            (rel_id, records.normalise_text(rec["title"] or ""),
-                             records.normalise_text(" ".join(p for p, _ in files[:400]))))
+            rel_id = _insert_release(con, rec)
+            known[ih] = rel_id
+            stats["inserted"] += 1
+            stats["files"] += con.execute("SELECT COUNT(*) FROM files WHERE rel_id=?",
+                                          (rel_id,)).fetchone()[0]
+            stats["episodes"] += con.execute("SELECT COUNT(*) FROM episodes WHERE rel_id=?",
+                                             (rel_id,)).fetchone()[0]
 
     con.commit()
     return {"stats": stats, "conflicts": conflicts}
@@ -174,7 +292,7 @@ def refresh_health(con: sqlite3.Connection, catalogue_files: list[pathlib.Path])
                 return v[0] if v else None
 
             sid = str(item.get("site_id"))
-            con.execute("""UPDATE releases SET size_feed=? WHERE site_id=?""",
+            con.execute("UPDATE releases SET size_feed=? WHERE site_id=?",
                         (int(first("size") or 0), sid))
             con.execute("""UPDATE health SET seeders=?, peers=?, grabs=?, refreshed_at=?
                            WHERE info_hash = (SELECT info_hash FROM releases WHERE site_id=?)""",
@@ -191,7 +309,8 @@ def refresh_health(con: sqlite3.Connection, catalogue_files: list[pathlib.Path])
 def run_build(cfg: Config, rebuild: bool = False, log=print) -> dict:
     con = connect(cfg.db)
     t0 = time.time()
-    res = ingest(con, cfg.chunks_dir, rebuild=rebuild)
+    files = ledger_files(cfg)
+    res = ingest(con, files, rebuild=rebuild)
     catalogues = sorted(cfg.ledger_dir.glob("catalogue-*.json"))
     n_health = refresh_health(con, catalogues)
     con.execute("INSERT OR REPLACE INTO meta (k,v) VALUES ('last_build', ?)", (str(int(time.time())),))
@@ -202,11 +321,13 @@ def run_build(cfg: Config, rebuild: bool = False, log=print) -> dict:
     size = con.execute("SELECT COALESCE(SUM(size),0) FROM releases").fetchone()[0]
     con.close()
     s = res["stats"]
-    log(f"ledger: {s['records']} records | inserted {s['inserted']} | skipped {s['skipped']} "
-        f"| conflicts {s['conflicts']} | files {s['files']:,} | episode rows {s['episodes']:,}")
+    log(f"ledger files: {len(files)} | records {s['records']} | inserted {s['inserted']} "
+        f"| updated {s['updated']} | unchanged {s['unchanged']} | removed {s['removed']} "
+        f"| conflicts {s['conflicts']}")
     if res["conflicts"]:
         log(f"  CONFLICTS (same info hash, different file list): {res['conflicts'][:10]}")
     log(f"db: {tot:,} releases ({packs:,} multi-media), {fcount:,} files, {size/1e12:.2f} TB, "
         f"health {n_health:,}, build {time.time()-t0:.1f}s")
     return {"releases": tot, "files": fcount, "packs": packs, "bytes": size,
-            "health": n_health, "conflicts": s["conflicts"]}
+            "health": n_health, "conflicts": s["conflicts"], "removed": s["removed"],
+            "updated": s["updated"], "inserted": s["inserted"]}

@@ -64,6 +64,18 @@ Same record shape, plus a removals list for deleted releases:
 File lists are immutable for a given info hash, so a delta is additive except for removals. A
 client that holds the previous edition never has to re-read a release it already has.
 
+Edition order matters: a client applies files by the date in the filename, snapshot before delta on
+the same day. A removal deletes the release together with its file rows, episode rows, health and
+search entry. A record that reappears with the same info hash and a different file list is a
+conflict — it is reported and not applied, because the file list cannot change for one info hash.
+
+### `selective_allowed`
+
+The one field that is policy rather than data. The client refuses a part-grab of a release whose
+`selective_allowed` is false (an explicit `force` overrides). A tracker that wants selective
+download to be a per-release permission sets this field per release; a tracker that never wants it
+sets it false everywhere. `true` means the receiver may take a subset of the files.
+
 ## Size
 
 Measured on 5,639 releases and 72,432 file paths:

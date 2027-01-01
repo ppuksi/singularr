@@ -6,6 +6,8 @@ fetch path against a stub Torznab endpoint that serves a generated .torrent.
 from __future__ import annotations
 
 import json
+import lzma
+import pathlib
 import tempfile
 import threading
 import time
@@ -271,6 +273,155 @@ class SingularrCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["releases"], 3)
         self.assertEqual(data["multi_media_releases"], 1)
+
+
+class LedgerRulesCase(unittest.TestCase):
+    """Rules that do not need a tracker: xz snapshot, delta removals, path indexing, selection."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="singularr-rules-")
+        cls.port = free_port()
+        ledger = pathlib.Path(cls.tmp) / "ledger"
+        ledger.mkdir(parents=True)
+        cfg_path = pathlib.Path(cls.tmp) / "config.json"
+        json.dump({"db": "db/singularr.db", "ledger_dir": "ledger",
+                   "trackers": [{"name": "example", "torznab": "http://127.0.0.1:9/x",
+                                 "api_key": "k", "guid_prefix": "example-"}],
+                   "server": {"host": "127.0.0.1", "port": cls.port}}, cfg_path.open("w"))
+        cls.cfg = cfgmod.load(cfg_path)
+
+        def rec(site, ih, title, files, selective=True, cats=("5000", "105000")):
+            return {"schema": "singularr/1", "tracker": "example", "site_id": site,
+                    "info_hash": ih, "title": title, "info_name": title, "added_at": 1790000000,
+                    "size": sum(s for _, s in files), "files": files,
+                    "file_count": len(files), "categories": list(cats),
+                    "selective_allowed": selective, "private": 1, "piece_length": 262144,
+                    "seen_at": 1790000000}
+
+        # snapshot: a) a 401-file release (index must not stop at 400), b) a no-select release,
+        #           c) a two-season pack for the slice test, d) a release the delta will remove
+        big = [[f"pack/file-{i:04d}.mkv", 1000] for i in range(1, 402)]
+        snapshot = [
+            rec("1", "1" * 40, "Big.Pack.2024.1080p", big),
+            rec("2", "2" * 40, "No.Select.2024.1080p", [["a.mkv", 5000], ["b.mkv", 6000]],
+                selective=False, cats=("2000", "102000")),
+            rec("3", "3" * 40, "Twin.Show.S01-S02.1080p",
+                [["S01/Twin Show S01E01.mkv", 1000], ["S01/Twin Show S01E02.mkv", 1000],
+                 ["S02/Twin Show S02E01.mkv", 4000]]),
+            rec("4", "4" * 40, "Gone.Soon.2024.1080p", [["g.mkv", 7000]], cats=("2000", "102000")),
+        ]
+        with lzma.open(ledger / "snapshot-2027-01-01.ndjson.xz", "wt", encoding="utf-8") as z:
+            for r in snapshot:
+                z.write(json.dumps(r) + "\n")
+
+        # delta: removes d, adds e
+        delta = [
+            {"schema": "singularr/1", "tracker": "example", "removals": ["4" * 40]},
+            rec("5", "5" * 40, "Added.After.2024.1080p", [["added.mkv", 8000]],
+                cats=("2000", "102000")),
+        ]
+        with (ledger / "delta-2027-01-02.ndjson").open("w") as fh:
+            for r in delta:
+                fh.write(json.dumps(r) + "\n")
+
+        cls.build_result = run_build(cls.cfg, log=lambda *a: None)
+        cls.srv = make_server(cls.cfg, "127.0.0.1", cls.port)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.key = local_key(cls.cfg)
+        cls.base = f"http://127.0.0.1:{cls.port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def get(self, path: str, **params):
+        url = f"{self.base}{path}"
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        with urllib.request.urlopen(url, timeout=30) as r:
+            return r.status, r.read()
+
+    def torznab(self, **params):
+        params.setdefault("apikey", self.key)
+        status, body = self.get("/torznab/api", **params)
+        root = ET.fromstring(body)
+        resp = root.find(".//newznab:response", NS)
+        total = int(resp.get("total")) if resp is not None and resp.get("total") else 0
+        return status, total, root.findall(".//item")
+
+    def test_xz_snapshot_and_delta_applied(self):
+        # 4 in the snapshot - 1 removed + 1 added = 4 releases
+        self.assertEqual(self.build_result["releases"], 4)
+        self.assertEqual(self.build_result["removed"], 1)
+        _, total, _ = self.torznab(t="search", q="Gone Soon")
+        self.assertEqual(total, 0, "a removal in a delta must delete the release")
+        _, total, _ = self.torznab(t="search", q="Added After")
+        self.assertEqual(total, 1)
+
+    def test_every_file_path_is_indexed_not_just_the_first_400(self):
+        _, total, items = self.torznab(t="search", q="file-0401")
+        self.assertEqual(total, 1, "path 401 of a release must be searchable")
+        self.assertIn("Big.Pack", items[0].findtext("title"))
+        _, total, _ = self.torznab(t="search", q="file-0001")
+        self.assertEqual(total, 1)
+
+    def test_exact_path_selection(self):
+        body = json.dumps({"site_id": "1", "paths": ["pack/file-0401.mkv"], "dry_run": True}).encode()
+        req = urllib.request.Request(f"{self.base}/api/grab", method="POST", data=body,
+                                     headers={"X-Api-Key": self.key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.loads(r.read())
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["picked"], 1)
+        self.assertEqual(data["file_count"], 401)
+        self.assertEqual(data["files"], ["pack/file-0401.mkv"])
+
+    def test_exact_path_must_exist(self):
+        body = json.dumps({"site_id": "1", "paths": ["pack/nope.mkv"], "dry_run": True}).encode()
+        req = urllib.request.Request(f"{self.base}/api/grab", method="POST", data=body,
+                                     headers={"X-Api-Key": self.key, "Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=30)
+        self.assertEqual(cm.exception.code, 400)
+        payload = json.loads(cm.exception.read())
+        cm.exception.close()
+        self.assertIn("not files of this release", payload["error"])
+
+    def test_selective_allowed_enforced(self):
+        body = json.dumps({"site_id": "2", "paths": ["a.mkv"], "dry_run": True}).encode()
+        req = urllib.request.Request(f"{self.base}/api/grab", method="POST", data=body,
+                                     headers={"X-Api-Key": self.key, "Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=30)
+        self.assertEqual(cm.exception.code, 400)
+        payload = json.loads(cm.exception.read())
+        cm.exception.close()
+        self.assertFalse(payload["ok"])
+        self.assertIn("selective_allowed", payload["error"])
+        # the whole release is still allowed, and force overrides the part-grab refusal
+        body = json.dumps({"site_id": "2", "dry_run": True}).encode()
+        req = urllib.request.Request(f"{self.base}/api/grab", method="POST", data=body,
+                                     headers={"X-Api-Key": self.key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertTrue(json.loads(r.read())["ok"])
+        body = json.dumps({"site_id": "2", "paths": ["a.mkv"], "dry_run": True, "force": True}).encode()
+        req = urllib.request.Request(f"{self.base}/api/grab", method="POST", data=body,
+                                     headers={"X-Api-Key": self.key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertTrue(json.loads(r.read())["ok"])
+
+    def test_tvsearch_slices_a_multi_season_pack(self):
+        _, total, items = self.torznab(t="tvsearch", q="Twin Show", season=2)
+        self.assertEqual(total, 1)
+        item = items[0]
+        self.assertEqual(item.findtext("title"), "Twin.Show.S02.1080p")
+        self.assertEqual(int(item.findtext("size")), 4000, "size must be the season's payload")
+        self.assertTrue(item.findtext("guid").endswith("-s02"))
+        self.assertIn("season=2", item.findtext("link"))
+        # a season the pack does not hold returns nothing
+        _, total, _ = self.torznab(t="tvsearch", q="Twin Show", season=5)
+        self.assertEqual(total, 0)
 
 
 if __name__ == "__main__":

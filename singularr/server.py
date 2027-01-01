@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import slices
 from .config import Config
 from .grab import CATEGORY as DEFAULT_CATEGORY, grab
 
@@ -127,11 +128,16 @@ def search_releases(db_path, q: str = "", cat: str | None = None, season: int | 
         con.close()
 
 
-def item_xml(row, base_url: str, key: str) -> str:
+def item_xml(row, base_url: str, key: str, slice_season: int | None = None,
+             slice_title: str | None = None, slice_size: int | None = None) -> str:
     dl = f"{base_url}/torznab/api?t=get&id={xml_escape(row['site_id'])}&apikey={key}"
+    if slice_season is not None:
+        dl += f"&season={slice_season}&slice=1"
+    title = slice_title or row["title"]
+    size = slice_size if slice_size is not None else row["size"]
     pub = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(row["added_at"] or 0))
     attrs = [("category", row["cat_parent"]), ("category", row["cat_site"]),
-             ("size", row["size"]),
+             ("size", size),
              ("seeders", row["seeders"] if row["seeders"] is not None else 0),
              ("peers", row["peers"] if row["peers"] is not None else 0),
              ("grabs", row["grabs"] if row["grabs"] is not None else 0),
@@ -144,14 +150,14 @@ def item_xml(row, base_url: str, key: str) -> str:
         f'                <torznab:attr name="{k}" value="{xml_escape(v)}" />'
         for k, v in attrs if v not in (None, ""))
     return f"""            <item>
-                <title>{xml_escape(row["title"])}</title>
-                <guid isPermaLink="false">{xml_escape(row["tracker"])}-{xml_escape(row["site_id"])}</guid>
+                <title>{xml_escape(title)}</title>
+                <guid isPermaLink="false">{xml_escape(row["tracker"])}-{xml_escape(row["site_id"])}{("-s%02d" % slice_season) if slice_season is not None else ""}</guid>
                 <link>{xml_escape(dl)}</link>
                 <comments>{xml_escape(row["page_url"])}</comments>
-                <description>{xml_escape(row["title"])}</description>
+                <description>{xml_escape(title)}</description>
                 <pubDate>{pub}</pubDate>
-                <size>{row["size"]}</size>
-                <enclosure url="{xml_escape(dl)}" length="{row["size"]}" type="application/x-bittorrent" />
+                <size>{size}</size>
+                <enclosure url="{xml_escape(dl)}" length="{size}" type="application/x-bittorrent" />
 {attr_xml}
             </item>"""
 
@@ -230,7 +236,7 @@ class Handler(BaseHTTPRequestHandler):
             if t == "caps":
                 return self._send(200, caps_xml(self.cfg.port).encode(), "application/xml")
             if t == "get":
-                return self.proxy_get(g("id"), g("tracker"))
+                return self.proxy_get(g("id"), g("tracker"), g("season"))
             if t in ("search", "tvsearch", "movie"):
                 return self.torznab_search(t, g)
             return self._send(400, b'<error code="200" description="unsupported t" />', "application/xml")
@@ -255,7 +261,8 @@ class Handler(BaseHTTPRequestHandler):
                        picks=list(body.get("pick") or []),
                        exact_paths=list(body.get("paths") or []),
                        category=body.get("category") or DEFAULT_CATEGORY,
-                       dry_run=bool(body.get("dry_run")))
+                       dry_run=bool(body.get("dry_run")),
+                       force=bool(body.get("force")))
         except Exception as e:  # noqa: BLE001
             return self._json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
         self._json(res, 200 if res.get("ok") else 400)
@@ -268,18 +275,33 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             limit, offset = 50, 0
         season = g("season")
+        season_i = int(season) if season and season.isdigit() else None
         rows, total = search_releases(
             self.cfg.db, q=g("q", "") or "", cat=g("cat"),
-            season=int(season) if season and season.isdigit() else None,
+            season=season_i,
             episode=int(g("ep")) if (g("ep") or "").isdigit() else None,
             year=int(g("year")) if (g("year") or "").isdigit() else None,
             imdbid=g("imdbid"), tmdbid=g("tmdbid"), limit=limit, offset=offset)
         base = f"http://{self.headers.get('Host', f'127.0.0.1:{self.cfg.port}')}"
         key = local_key(self.cfg)
-        items = [item_xml(r, base, key) for r in rows]
+        items = []
+        for r in rows:
+            # a multi-season pack holding the season this query asks for is rewritten into a
+            # single-season release so the arr can accept it (see slices.py)
+            if t == "tvsearch" and season_i is not None:
+                seasons = slices.seasons_of(self.cfg, r["rel_id"])
+                if len(seasons) > 1:
+                    hit = next((x for x in seasons if x["season"] == season_i), None)
+                    if hit:
+                        items.append(item_xml(
+                            r, base, key, slice_season=hit["season"],
+                            slice_title=slices.slice_title(r["title"] or "", hit["season"]),
+                            slice_size=hit["bytes"]))
+                    continue  # a multi-season pack without that season is not an answer here
+            items.append(item_xml(r, base, key))
         self._send(200, rss(items, offset, total, self.cfg.port).encode(), "application/xml")
 
-    def proxy_get(self, site_id: str | None, tracker_name: str | None):
+    def proxy_get(self, site_id: str | None, tracker_name: str | None, season: str | None = None):
         if not site_id or not site_id.isdigit():
             return self._send(400, b'<error code="200" description="missing id" />', "application/xml")
         con = db_conn(self.cfg.db)
@@ -296,7 +318,16 @@ class Handler(BaseHTTPRequestHandler):
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         try:
             with urllib.request.urlopen(req, timeout=90) as r:
-                return self._send(r.status, r.read(), "application/x-bittorrent")
+                body = r.read()
+                if season and season.isdigit():
+                    con = db_conn(self.cfg.db)
+                    row = con.execute("SELECT info_hash FROM releases WHERE site_id=? LIMIT 1",
+                                      (site_id,)).fetchone()
+                    con.close()
+                    if row:
+                        slices.record_intent(self.cfg, row["info_hash"], int(season), site_id)
+                        print(f"   slice intent: site={site_id} season={season}", flush=True)
+                return self._send(r.status, body, "application/x-bittorrent")
         except urllib.error.HTTPError as e:
             return self._send(e.code, e.read(), "application/xml")
         except Exception as e:  # noqa: BLE001
@@ -380,6 +411,8 @@ def make_server(cfg: Config, host: str | None = None, port: int | None = None) -
 
 def run_server(cfg: Config, host: str | None = None, port: int | None = None) -> int:
     srv = make_server(cfg, host, port)
+    stop = threading.Event()
+    threading.Thread(target=slices.watcher, args=(cfg, stop), daemon=True).start()
     print(f"singularr listening on http://{cfg.host}:{cfg.port}  (db {cfg.db})", flush=True)
     try:
         srv.serve_forever()

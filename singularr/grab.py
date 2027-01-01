@@ -176,8 +176,9 @@ def _torrent(cfg: Config, tracker_name: str, site_id: str) -> bytes:
 
 def grab(cfg: Config, site_id: str | None = None, info_hash: str | None = None,
          picks: list[str] | None = None, exact_paths: list[str] | None = None,
-         category: str | None = None, dry_run: bool = False) -> dict:
-    """picks are case-insensitive substrings; exact_paths must match a file row precisely."""
+         category: str | None = None, dry_run: bool = False, force: bool = False) -> dict:
+    """Selection: `exact_paths` must be file rows of this release and nothing else is taken;
+    `picks` are case-insensitive substrings. Both given = the union. Neither = the whole release."""
     rel = _resolve(cfg, site_id, info_hash)
     if not rel:
         return {"ok": False, "error": "release not in the index"}
@@ -185,19 +186,28 @@ def grab(cfg: Config, site_id: str | None = None, info_hash: str | None = None,
     all_paths = [f["path"] for f in files]
     sizes = {f["path"]: f["size"] for f in files}
 
-    want: list[str] = []
-    for p in all_paths:
-        if p not in want and (not picks or any(s.lower() in p.lower() for s in picks)):
-            want.append(p)
+    exact = list(exact_paths or [])
+    unknown = [p for p in exact if p not in all_paths]
+    if unknown:
+        return {"ok": False, "error": f"{len(unknown)} path(s) are not files of this release",
+                "unknown": unknown[:20], "available": all_paths[:40]}
+
+    selected: list[str] = []
     if picks:
-        missing = [s for s in picks if not any(s.lower() in p.lower() for p in all_paths)]
-    else:
-        missing = []
-    want = sorted(set(want) | set(exact_paths or []))
-    if picks and not want:
+        selected = [p for p in all_paths if any(s.lower() in p.lower() for s in picks)]
+    selected = sorted(set(selected) | set(exact))
+    missing = [s for s in (picks or []) if not any(s.lower() in p.lower() for p in all_paths)]
+    if (picks or exact) and not selected:
         return {"ok": False, "error": "no file matched the pick", "patterns": picks,
                 "available": all_paths[:40]}
+    want = selected or all_paths
     whole = len(want) == len(all_paths)
+
+    if not whole and not rel["selective_allowed"] and not force:
+        return {"ok": False, "error": "this release is not marked selective_allowed: the tracker "
+                                      "does not allow taking part of it (pass force to override)",
+                "file_count": len(all_paths), "picked": len(want),
+                "selective_allowed": False}
 
     summary = {
         "site_id": rel["site_id"], "info_hash": rel["info_hash"], "title": rel["title"],

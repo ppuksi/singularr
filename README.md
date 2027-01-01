@@ -15,6 +15,11 @@ every `.torrent` still comes from the tracker with your own passkey.
 - Episode table from the file names (`S01E02`, `1x02`, anime `- 07`), so `tvsearch&season=&ep=`
   matches a season pack that has no episode in its title.
 - `t=get` is proxied to the tracker, never cached or re-served.
+- Ledger importer for compressed snapshots and deltas: `.ndjson`, `.ndjson.xz`, `.ndjson.gz`,
+  applied in edition order, with `removals` deleting a release everywhere it is stored.
+- Season slices: `tvsearch&season=` on a multi-season pack answers with a single-season release,
+  and the grab path downloads only that season's files.
+- `selective_allowed` is enforced: a part-grab of a release the tracker did not mark is refused.
 - File API: `/api/search` returns the matching file rows, `/api/files?hash=` lists one release.
 - Grab: take only the files you pick out of a pack (`add stopped` → `filePrio` 0/1 → resume → verify).
 
@@ -23,7 +28,7 @@ every `.torrent` still comes from the tracker with your own passkey.
 1. `git clone https://github.com/ppuksi/singularr && cd singularr`
 2. `cp config.example.json config.json` and fill in `trackers[]`: name, Torznab URL, API key.
 3. `python3 -m singularr fetch` — pages the catalogue, then one `t=get` per release. Paced, resumable.
-4. `python3 -m singularr build` — ledger → SQLite with FTS5.
+4. `python3 -m singularr build` — ledger (snapshot + deltas, plain or xz/gz) → SQLite with FTS5.
 5. `python3 -m singularr serve` and `python3 -m singularr key` — add that key and
    `http://127.0.0.1:8895/torznab` to Prowlarr as a Torznab indexer.
 
@@ -64,11 +69,15 @@ Everything else:
 | `/torznab/api?t=get&id=` | the tracker's `.torrent`, passed through |
 | `/api/search?q=` | release matches, each with the file rows that matched |
 | `/api/files?hash=` | every file of one release |
-| `POST /api/grab` | `{"site_id": "…", "pick": ["S03"], "dry_run": false}` |
+| `POST /api/grab` | `{"site_id": "…", "paths": ["exact/file.mkv"], "pick": ["S03"], "dry_run": false, "force": false}` |
 | `/api/stats` | index size, pack count, last build |
 
 `/api/*` needs the key from `python3 -m singularr key` — in an `X-Api-Key` header or an `apikey`
 query parameter. `dry_run: true` on a grab returns what would be taken and touches nothing.
+
+Grab selection: `paths` are exact file rows of that release (anything else is refused and listed),
+`pick` is a case-insensitive substring, both together are the union, neither takes the whole
+release. A partial grab on a release whose `selective_allowed` is false is refused unless `force`.
 
 ## Grab
 
@@ -90,14 +99,28 @@ hit-and-run rules, so check them first; every partial grab says so in `policy_no
 `docs/PROTOCOL.md` — the record schema (`singularr/1`), what a snapshot and a delta look like, and
 the measured size of a real catalogue.
 
+Files live under `ledger_dir` (default `ledger/`); `build` walks it recursively:
+
+| file | what |
+|---|---|
+| `snapshot-YYYY-MM-DD.ndjson.xz` | full catalogue |
+| `delta-YYYY-MM-DD.ndjson.xz` | changed records plus `{"removals": [info_hash, …]}` |
+
+Order is by the date in the name, snapshot before delta on the same day. A record already in the
+database with the same file list updates its mutable fields; a record with a different file list
+for the same info hash is a conflict and is not applied; a `removals` entry deletes the release,
+its files, episodes, health row and search entry.
+
 ## Tests
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-12 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
-search, episode matching, padding excluded from size, the file API, the grab dry run, stats.
+18 tests: fetch and build through a stub Torznab, caps, key enforcement, title and file-path
+search, episode matching, padding excluded from size, the file API, the grab dry run, stats;
+plus xz snapshot + delta removals, path indexing past 400 files per release, exact-path selection,
+`selective_allowed` enforcement and the multi-season slice.
 
 ## Limits
 
