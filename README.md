@@ -126,10 +126,10 @@ hit-and-run rules, so check them first; every partial grab says so in `policy_no
 `docs/PROTOCOL.md` — the record schema (`singularr/1`), what a snapshot and a delta look like, and
 the measured size of a real catalogue.
 
-`docs/OPEN-ITEMS.md` — the known gaps that are design-level, not bugs (15 items: edition identity and
+`docs/OPEN-ITEMS.md` — the known gaps that are design-level, not bugs (17 items: edition identity and
 signing, tombstones, `selective_allowed` ownership, v2 hashes, the key in enclosure URLs, cross-tracker
 identity, catalogue reconciliation, applied-edition state, category names, migration, padding, health
-TTL, the missing ledger producer, the prototype), each with what "done" would look like, so they can
+TTL, the missing ledger producer, health in a ledger-only world, edition filename conventions, the prototype), each with what "done" would look like, so they can
 be picked up, argued about or dropped without re-deriving.
 
 Files live under `ledger_dir` (default `ledger/`); `build` walks it recursively:

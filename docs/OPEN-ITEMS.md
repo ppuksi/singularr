@@ -41,27 +41,37 @@ altered in transit unnoticed.
 
 `removals` only helps a client that already indexed the release, and removals are not persisted.
 
-- What breaks today: rank-first order means an old snapshot can no longer undo a newer delta inside
-  one ledger, but a client that never saw the delta, or that drops a delta during a rotation, keeps
-  the release as live. A release removed and later re-published has no defined behaviour: the same
-  info hash after a removal is indistinguishable from a correction.
+- What breaks today: ordering is rank first, then date (`build.py` `ledger_files`), so **every**
+  delta applies after **every** snapshot. A snapshot that re-publishes a release which an *older*
+  delta removed therefore loses: `snapshot-2027-01-01` + `index-2027-01-20` + `delta-2027-01-05`
+  ends with the release deleted. And a client that never saw a delta (or dropped it during a
+  rotation) keeps the removed release live for good.
+- Blocker: this cannot be settled until editions carry `seq` / `prev` (item 1) — a filename cannot
+  say "this snapshot supersedes that delta". `docs/PROTOCOL.md` also calls a re-appearance with a
+  different file list a conflict, which is not a resurrection rule either.
 - What is missing: a tombstone table with a retention window, and a rule for re-appearance.
-- Done looks like: the protocol names the retention window; the client keeps tombstones for it; a
-  post-removal insert is treated as new, not as a conflict.
+- Done looks like: the protocol names the retention window and the supersede rule; the client keeps
+  tombstones for it; a post-removal insert is treated as new, not as a conflict.
 - Code: `singularr/build.py` (`_delete_release`, `SCHEMA`).
 
-## 4. `selective_allowed` is the client's guess, not the tracker's field — **partial**
+## 4. `selective_allowed` has no tracker source yet — **partial**
 
 `docs/PROTOCOL.md` describes `selective_allowed` as a per-release permission from the tracker. No
-tracker publishes it yet, so `records.build_record()` invents it (`len(media) > 1`): every release
-with more than one media file is guessed selective.
+tracker publishes it, and the two code paths treat that differently:
+
+- the **ledger path stores what the record says** (`build.py` `_insert_release`): a record without the
+  field lands as `0` = *deny*, not as a guess — so a tracker that omits it makes every release
+  non-selective on a ledger-fed index;
+- only the client's own scrape path guesses: `records.build_record()` sets it to `len(media) > 1`
+  (a count of video/audio files, not a file count).
 
 - What is missing: the tracker sending the field per release — and, if the H&R policy differs, a way
   to express more than one bit (the protocol text names several shapes; the record carries one
   boolean).
 - Done looks like: the record carries `selective_allowed` from the tracker plus (optionally)
   `policy: "exempt" | "min_seed" | "none"`; `build_record` stops guessing when the field is present.
-- Code: `singularr/records.py` (`build_record`), `singularr/grab.py`, `singularr/server.py`.
+- Code: `singularr/build.py` (`_insert_release`), `singularr/records.py` (`build_record`),
+  `singularr/grab.py`, `singularr/server.py`.
 
 ## 5. v2 / hybrid hashes documented, only v1 computed — **partial**
 
@@ -108,7 +118,9 @@ reconciled.
 key across trackers". `removals` deletes by info hash with no tracker scope.
 
 - What breaks today: the same release indexed from two trackers either collides (one row wins) or
-  one tracker's `removals` deletes the other's row.
+  one tracker's `removals` deletes the other's row. A re-import of the second tracker's record
+  updates fields but leaves the first tracker's `tracker` / `site_id` in the row, so the download
+  link then points at the wrong tracker's site id.
 - Done looks like: the key is `(tracker, info_hash)` and `removals` are scoped to the edition's
   tracker — or the protocol says each tracker publishes its own ledger and hashes are not global.
 - Code: `singularr/build.py` (`SCHEMA`, `_delete_release`).
@@ -180,6 +192,25 @@ piecemeal during the audit rounds but still differs: its GET `/api/stats|search|
   audit). `docs/PROTOCOL.md` + this repo are the source of truth.
 - Files to delete then: `scrape_fip.py`, `build_db.py`, `singularr_torznab.py`, `grab.py`,
   `slices.py`, `verify.py` under `/home/pasip/work/singularr/`.
+
+## 16. Health (seeders/peers/grabs) has no source in a ledger-only world — **open** — tracker-side
+
+`refresh_health` fills health from the Torznab catalogue (`ledger/catalogue-<tracker>.json`). A client
+that only ingests a published ledger has no catalogue, so every release would serve 0 seeders and
+the arrs' seeder minimums would filter everything out.
+
+- Done looks like: the ledger carries health (or a freshness stamp per release), or the protocol
+  states that the client must keep polling the feed for health even when it indexes from a ledger.
+- Code: `singularr/build.py` (`refresh_health`).
+
+## 17. Edition filename conventions are not a contract — **open**
+
+`ledger_files` ranks by name: anything matching `snapshot` / `index-` is rank 0, `delta` is rank 1,
+and any other `.ndjson` name sorts **after** every delta (rank 2). A tracker that names its files
+differently (say `changes-2027-01-05.ndjson`) sorts its deltas last regardless of date.
+
+- Done looks like: the edition rank lives in the file (item 1's header), not in the filename.
+- Code: `singularr/build.py` (`ledger_files`).
 
 ---
 
